@@ -22,6 +22,14 @@ interface OnboardingStepLayoutProps {
   onCta: () => void | Promise<void>;
   ctaLoading?: boolean;
   ctaDisabled?: boolean;
+  /**
+   * Back control. Every step except the first passes this — an onboarding
+   * wizard the user cannot walk backwards through makes a mistyped income or
+   * a wrong category set unrecoverable without restarting the app.
+   */
+  onBack?: () => void;
+  /** Back button label. Default: "Back" */
+  backLabel?: string;
   children?: React.ReactNode;
 }
 
@@ -35,10 +43,15 @@ export function OnboardingStepLayout({
   onCta,
   ctaLoading,
   ctaDisabled,
+  onBack,
+  backLabel = 'Back',
   children,
 }: OnboardingStepLayoutProps): React.JSX.Element {
   const { colors } = useAppTheme();
 
+  // The CTA is a sticky footer, not the last child of the ScrollView: on
+  // steps taller than the screen (AllocateEnvelopes with several rows) a
+  // trailing button sat below the fold, so "Next" had to be scrolled for.
   const scrollContent = (
     <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
       {step !== undefined && totalSteps !== undefined && (
@@ -64,23 +77,41 @@ export function OnboardingStepLayout({
         {subtitle}
       </Text>
       {children}
+    </ScrollView>
+  );
+
+  const footer = (
+    <View style={[styles.footer, { backgroundColor: colors.background }]}>
       <Button
         mode="contained"
         onPress={onCta}
         loading={ctaLoading}
         disabled={Boolean(ctaDisabled || ctaLoading)}
-        style={styles.button}
         contentStyle={styles.buttonContent}
         testID="onboarding-cta"
       >
         {ctaLabel}
       </Button>
-    </ScrollView>
+      {onBack !== undefined && (
+        <Button
+          mode="text"
+          onPress={onBack}
+          disabled={ctaLoading}
+          style={styles.backButton}
+          testID="onboarding-back"
+        >
+          {backLabel}
+        </Button>
+      )}
+    </View>
   );
 
   if (!avoidKeyboard) {
     return (
-      <View style={[styles.flex, { backgroundColor: colors.background }]}>{scrollContent}</View>
+      <View style={[styles.flex, { backgroundColor: colors.background }]}>
+        {scrollContent}
+        {footer}
+      </View>
     );
   }
 
@@ -90,6 +121,7 @@ export function OnboardingStepLayout({
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       {scrollContent}
+      {footer}
     </KeyboardAvoidingView>
   );
 }
@@ -106,6 +138,7 @@ const styles = StyleSheet.create({
   progressDot: { height: 8, borderRadius: 4 },
   title: { fontFamily: 'PlusJakartaSans_700Bold' },
   subtitle: { marginBottom: spacing.base },
-  button: { marginTop: spacing.lg },
+  footer: { paddingHorizontal: spacing.xl, paddingTop: spacing.sm, paddingBottom: spacing.base },
   buttonContent: { paddingVertical: spacing.xs },
+  backButton: { marginTop: spacing.xs },
 });

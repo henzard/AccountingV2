@@ -4,6 +4,7 @@ import { Text, Button, Surface } from 'react-native-paper';
 import { formatCurrency } from '../../utils/currency';
 import { spacing, radius } from '../../theme/tokens';
 import { useAppTheme } from '../../theme/useAppTheme';
+import type { EnvelopeScope } from '../../../domain/envelopes/EnvelopeEntity';
 
 interface CoachingModalProps {
   visible: boolean;
@@ -11,6 +12,23 @@ interface CoachingModalProps {
   overspendCents: number;
   onProceed: () => void;
   onCancel: () => void;
+  /**
+   * REG-8/VAL2-2: a persistent envelope (fund) has no "budget" to go over —
+   * `overspendCents` there is the amount short of its saved balance, so the
+   * detail sentence must read differently. Defaults to 'period' (the
+   * original, budget-scoped wording) so existing callers are unaffected.
+   */
+  scope?: EnvelopeScope;
+  /**
+   * VAL2-9: "cover it from another envelope" — moving unspent ALLOCATION
+   * from a sibling envelope only makes sense for a PERIOD-scoped overspend
+   * (a fund's "over budget" reading is against its own saved balance, not a
+   * monthly allocation another fund could lend it). Omit — or pass
+   * `undefined` — to hide the action entirely: this happens both when
+   * `scope` is 'persistent' and when the caller found no sibling envelope
+   * with enough unspent money to cover the shortfall.
+   */
+  onCoverFromAnotherEnvelope?: () => void;
 }
 
 export function CoachingModal({
@@ -19,6 +37,8 @@ export function CoachingModal({
   overspendCents,
   onProceed,
   onCancel,
+  scope = 'period',
+  onCoverFromAnotherEnvelope,
 }: CoachingModalProps): React.JSX.Element {
   const { colors } = useAppTheme();
 
@@ -41,8 +61,21 @@ export function CoachingModal({
             style={[styles.overspend, { color: colors.error }]}
             testID="coaching-overspend-amount"
           >
-            This transaction puts you {formatCurrency(overspendCents)} over budget.
+            {scope === 'persistent'
+              ? `This transaction is ${formatCurrency(overspendCents)} more than what's saved in this fund.`
+              : `This transaction puts you ${formatCurrency(overspendCents)} over budget.`}
           </Text>
+
+          {scope === 'period' && onCoverFromAnotherEnvelope && (
+            <Button
+              mode="text"
+              onPress={onCoverFromAnotherEnvelope}
+              style={styles.coverBtn}
+              testID="coaching-cover-from-another-envelope"
+            >
+              Cover it from another envelope
+            </Button>
+          )}
 
           <View style={styles.buttons}>
             <Button mode="outlined" onPress={onCancel} style={styles.btn} testID="coaching-cancel">
@@ -95,6 +128,9 @@ const styles = StyleSheet.create({
   overspend: {
     textAlign: 'center',
     marginBottom: spacing.lg,
+  },
+  coverBtn: {
+    marginBottom: spacing.sm,
   },
   buttons: {
     flexDirection: 'row',

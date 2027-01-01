@@ -11,6 +11,16 @@
  *   toAssign = incomeTotal - expenseAllocationTotal
  *
  * Sealed against future envelope types — no enumeration of spending subtypes.
+ *
+ * PERSISTENT envelopes ('sinking_fund' | 'emergency_fund' | 'savings' |
+ * 'baby_step') count toward `expenseAllocationTotal` by their
+ * `allocatedCents` and NOTHING else, because on those rows `allocatedCents`
+ * is precisely this period's MONTHLY CONTRIBUTION — the money being assigned
+ * out of this period's income. Their accumulated balance is a separate,
+ * derived figure (`getPersistentEnvelopeSavedCents`) built from the
+ * contribution ledger, and it must never reach this calculation: charging a
+ * fund's whole R1,500 saved against one month's income would show the budget
+ * wildly overcommitted every period after the first.
  */
 
 import type { EnvelopeEntity } from '../envelopes/EnvelopeEntity';
@@ -26,7 +36,20 @@ export interface BudgetBalance {
   toAssign: number;
 }
 
-export function calculateBudgetBalance(envelopes: EnvelopeEntity[]): BudgetBalance {
+/**
+ * The only three fields this calculation reads. Typed structurally rather
+ * than as a whole `EnvelopeEntity` so a caller working with an in-progress,
+ * not-yet-persisted allocation set — the rollover wizard's adjust step, whose
+ * "To assign" figure must reflect what the user has TYPED, not what is in the
+ * database — can pass those numbers straight in instead of fabricating full
+ * entities. Every existing `EnvelopeEntity[]` caller still satisfies this.
+ */
+export type BudgetBalanceInput = Pick<
+  EnvelopeEntity,
+  'allocatedCents' | 'envelopeType' | 'isArchived'
+>;
+
+export function calculateBudgetBalance(envelopes: readonly BudgetBalanceInput[]): BudgetBalance {
   let incomeTotal = 0;
   let totalAllocated = 0;
 

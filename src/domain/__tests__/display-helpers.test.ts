@@ -141,8 +141,15 @@ describe('getPercentRemaining', () => {
     expect(getPercentRemaining(baseEnvelope)).toBe(75);
   });
 
-  it('returns 100 when allocatedCents is 0', () => {
-    expect(getPercentRemaining({ ...baseEnvelope, allocatedCents: 0 })).toBe(100);
+  it('returns 100 when allocatedCents is 0 and nothing was spent', () => {
+    expect(getPercentRemaining({ ...baseEnvelope, allocatedCents: 0, spentCents: 0 })).toBe(100);
+  });
+
+  // This case used to assert 100 while inheriting baseEnvelope's 25 000c of
+  // spend — a full green fill bar beside a red −R250,00. Nothing allocated and
+  // money out is 0% remaining, not 100%.
+  it('returns 0 when allocatedCents is 0 but money was spent', () => {
+    expect(getPercentRemaining({ ...baseEnvelope, allocatedCents: 0 })).toBe(0);
   });
 
   it('returns 0 when fully spent', () => {
@@ -151,6 +158,18 @@ describe('getPercentRemaining', () => {
 
   it('returns 0 (clamped) when overspent', () => {
     expect(getPercentRemaining({ ...baseEnvelope, spentCents: 150000 })).toBe(0);
+  });
+
+  // REFUNDS: `spentCents` is a derived signed SUM, so an envelope whose
+  // refunds exceed its purchases has a NEGATIVE spend. Unclamped that reads
+  // "130% remaining" on the card — an envelope cannot have more budget left
+  // than it was allocated.
+  it('returns 100 (clamped) when the envelope is net-refunded', () => {
+    expect(getPercentRemaining({ ...baseEnvelope, spentCents: -30000 })).toBe(100);
+  });
+
+  it('still returns 100 for a heavily net-refunded envelope', () => {
+    expect(getPercentRemaining({ ...baseEnvelope, spentCents: -500000 })).toBe(100);
   });
 });
 
@@ -266,6 +285,7 @@ describe('LogMeterReadingUseCase', () => {
   const mockRepo = {
     insert: jest.fn().mockResolvedValue(undefined),
     findByDate: jest.fn().mockResolvedValue(null),
+    findByHousehold: jest.fn().mockResolvedValue([]),
   };
   const mockAudit = { log: jest.fn().mockResolvedValue(undefined) };
   const fakeSyncedRepo = {

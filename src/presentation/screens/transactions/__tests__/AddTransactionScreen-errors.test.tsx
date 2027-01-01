@@ -11,6 +11,10 @@ import { render, fireEvent, waitFor } from '@testing-library/react-native';
 
 // ─── Navigation mock ──────────────────────────────────────────────────────────
 const mockGoBack = jest.fn();
+jest.mock('../../../boot/eveningLogPrompt', () => ({
+  rearmEveningLogPrompt: jest.fn().mockResolvedValue(undefined),
+  rearmBudgetNudges: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock('@react-navigation/native', () => ({
   ...jest.requireActual('@react-navigation/native'),
   useNavigation: () => ({ goBack: mockGoBack }),
@@ -126,12 +130,25 @@ jest.mock('../../../../data/local/db', () => ({
   },
 }));
 
+jest.mock('../../../../infrastructure/notifications/HouseholdNotifier', () => ({
+  householdNotifier: { notifyHousehold: jest.fn() },
+}));
+
 // spentCents is derived from the ledger (getEnvelopeSpentCents), not a stored
 // column — mocked so setupDbChain's row fixtures (which already carry a
 // `spentCents` value) flow straight through unchanged.
 jest.mock('../../../../data/local/balances/EnvelopeBalanceQuery', () => ({
   getEnvelopeSpentCents: jest.fn(),
   envelopeScopeCondition: jest.fn(() => 'scope-condition'),
+}));
+
+jest.mock('../../../hooks/usePersistentEnvelopeSavings', () => ({
+  usePersistentEnvelopeSavings: jest.fn(() => ({
+    savedCentsByEnvelopeId: new Map(),
+    loading: false,
+    error: null,
+    reload: jest.fn(),
+  })),
 }));
 
 // ─── AuditLogger mock ─────────────────────────────────────────────────────────
@@ -176,6 +193,7 @@ jest.mock('drizzle-orm', () => ({
   and: jest.fn((...a: unknown[]) => a),
   eq: jest.fn((c: unknown, v: unknown) => ({ c, v })),
   ne: jest.fn((c: unknown, v: unknown) => ({ c, v })),
+  isNull: jest.fn((c: unknown) => ({ isNull: c })),
 }));
 
 // ─── Schema mock ──────────────────────────────────────────────────────────────

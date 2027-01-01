@@ -24,6 +24,15 @@ jest.mock('@react-navigation/native', () => ({
 }));
 
 jest.mock('../../../../data/local/db', () => ({ db: {} }));
+jest.mock('react-native-safe-area-context', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const RN = require('react');
+  return {
+    useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
+    SafeAreaView: ({ children, ...p }: { children?: React.ReactNode; [k: string]: unknown }) =>
+      RN.createElement('View', p, children),
+  };
+});
 
 jest.mock('../../../hooks/useEnvelopes', () => ({
   useEnvelopes: jest.fn().mockReturnValue({ envelopes: [], loading: false, reload: jest.fn() }),
@@ -31,11 +40,29 @@ jest.mock('../../../hooks/useEnvelopes', () => ({
 jest.mock('../../../hooks/useBabySteps', () => ({
   useBabySteps: jest.fn().mockReturnValue({ statuses: [] }),
 }));
+jest.mock('../../../hooks/usePersistentEnvelopeSavings', () => ({
+  usePersistentEnvelopeSavings: jest.fn().mockReturnValue({
+    savedCentsByEnvelopeId: new Map(),
+    loading: false,
+    error: null,
+    reload: jest.fn(),
+  }),
+}));
 jest.mock('../../../../domain/shared/resolveBabyStepIsActive', () => ({
   resolveBabyStepIsActive: jest.fn().mockResolvedValue(false),
 }));
 jest.mock('../../../../domain/scoring/resolveLoggingDays', () => ({
   resolveLoggingDays: jest.fn().mockResolvedValue(0),
+}));
+jest.mock('../resolveMeterReadingsLogged', () => ({
+  resolveMeterReadingsLogged: jest.fn().mockResolvedValue(false),
+}));
+// The current period has no envelopes (see the useEnvelopes mock below) and
+// an earlier period (June) does — this is what makes the wizard eligible to
+// open, per the new "zero this period, some earlier period" rule.
+jest.mock('../findLatestPeriodWithEnvelopes', () => ({
+  findLatestPeriodWithEnvelopes: jest.fn().mockResolvedValue('2026-06-01'),
+  hasPeriodScopedEnvelopeAfter: jest.fn().mockResolvedValue(false),
 }));
 
 // New period detected, and not yet acknowledged (getItem resolves null).
@@ -87,14 +114,33 @@ jest.mock('../../../stores/appStore', () => ({
 jest.mock('react-native-paper', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const React = require('react');
+  const Dialog = ({
+    children,
+    visible,
+    testID,
+  }: {
+    children?: React.ReactNode;
+    visible?: boolean;
+    testID?: string;
+  }) => (visible ? React.createElement('View', { testID }, children) : null);
+  Dialog.Title = ({ children }: { children?: React.ReactNode }) =>
+    React.createElement('Text', null, children);
+  Dialog.Content = ({ children }: { children?: React.ReactNode }) =>
+    React.createElement('View', null, children);
+  Dialog.Actions = ({ children }: { children?: React.ReactNode }) =>
+    React.createElement('View', null, children);
   return {
     Text: ({ children }: { children?: React.ReactNode }) =>
       React.createElement('Text', null, children),
     Button: ({ onPress, children }: { onPress?: () => void; children?: React.ReactNode }) =>
       React.createElement('Pressable', { onPress }, children),
+    FAB: ({ onPress, testID }: { onPress?: () => void; testID?: string }) =>
+      React.createElement('Pressable', { onPress, testID: testID ?? 'fab' }),
     ActivityIndicator: () => React.createElement('View', { testID: 'loading' }),
     Surface: ({ children }: { children?: React.ReactNode }) =>
       React.createElement('View', null, children),
+    Portal: ({ children }: { children?: React.ReactNode }) => children,
+    Dialog,
   };
 });
 jest.mock('react-native-vector-icons/MaterialCommunityIcons', () => 'Icon');

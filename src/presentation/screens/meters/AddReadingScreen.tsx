@@ -1,15 +1,17 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { StyleSheet, ScrollView, View } from 'react-native';
-import { Text, TextInput, Button, SegmentedButtons, HelperText, Chip } from 'react-native-paper';
+import { Text, TextInput, Button, SegmentedButtons, HelperText, Surface } from 'react-native-paper';
 import { format } from 'date-fns';
-import { and, eq, desc } from 'drizzle-orm';
+import { and, eq, desc, isNull } from 'drizzle-orm';
 import { db } from '../../../data/local/db';
 import { meterReadings as meterReadingsTable } from '../../../data/local/schema';
 import { AuditLogger } from '../../../data/audit/AuditLogger';
 import { LogMeterReadingUseCase } from '../../../domain/meterReadings/LogMeterReadingUseCase';
 import { AnomalyDetector } from '../../../domain/meterReadings/AnomalyDetector';
+import { logger } from '../../../infrastructure/logging/Logger';
 import { useAppStore } from '../../stores/appStore';
 import { useToastStore } from '../../stores/toastStore';
+import { confirm } from '../../components/shared/ConfirmDialogHost';
 import { spacing } from '../../theme/tokens';
 import { useAppTheme } from '../../theme/useAppTheme';
 import type {
@@ -19,6 +21,7 @@ import type {
 import { getMeterUnitLabel } from '../../../domain/meterReadings/MeterReadingEntity';
 import type { AddReadingScreenProps } from '../../navigation/types';
 import { parseMoneyInput } from '../../utils/parseMoneyInput';
+import type { Result } from '../../../domain/shared/types';
 
 const audit = new AuditLogger(db);
 const anomalyDetector = new AnomalyDetector();
@@ -70,23 +73,43 @@ export const AddReadingScreen: React.FC<AddReadingScreenProps> = ({ navigation, 
   const today = format(new Date(), 'yyyy-MM-dd');
 
   useEffect(() => {
+    // Drop the previous meter's history first, and ignore a query that
+    // resolves after the meter changed — anomaly checks must never compare a
+    // reading against another meter's readings.
+    let cancelled = false;
+    setPriorReadings([]);
     db.select()
       .from(meterReadingsTable)
       .where(
         and(
           eq(meterReadingsTable.householdId, householdId),
           eq(meterReadingsTable.meterType, meterType),
+          isNull(meterReadingsTable.deletedAt),
         ),
       )
       .orderBy(desc(meterReadingsTable.readingDate))
       .limit(10)
-      .then((rows) => setPriorReadings(rows as MeterReadingEntity[]));
+      .then((rows) => {
+        if (!cancelled) setPriorReadings(rows as MeterReadingEntity[]);
+      })
+      .catch((err) => {
+        // Anomaly detection is a nice-to-have — if prior readings fail to
+        // load, priorReadings stays empty, checkAnomaly's `length < 4` guard
+        // keeps anomaly detection silently disabled, and saving still works.
+        logger.error('AddReadingScreen: failed to load prior readings for anomaly detection', err, {
+          householdId,
+          meterType,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [householdId, meterType]);
 
   const checkAnomaly = useCallback(
     (valueStr: string) => {
-      const value = parseFloat(valueStr);
-      if (isNaN(value) || priorReadings.length < 4) {
+      const parsedReading = parseReadingValue(valueStr);
+      if (!parsedReading.ok || priorReadings.length < 4) {
         setAnomalyWarning(null);
         return;
       }
@@ -94,7 +117,7 @@ export const AddReadingScreen: React.FC<AddReadingScreenProps> = ({ navigation, 
         id: 'preview',
         householdId,
         meterType,
-        readingValue: value,
+        readingValue: parsedReading.value,
         readingDate: today,
         costCents: null,
         vehicleId: null,
@@ -138,25 +161,60 @@ export const AddReadingScreen: React.FC<AddReadingScreenProps> = ({ navigation, 
       }
       costCents = parsedCost.cents;
     }
+    const attempt = (meterReplaced: boolean): Promise<Result<MeterReadingEntity>> => {
+      const uc = new LogMeterReadingUseCase(db, audit, {
+        householdId,
+        meterType,
+        readingValue: value,
+        readingDate: today,
+        costCents,
+        vehicleId: null,
+        notes: notes.trim() || null,
+        ...(meterReplaced ? { meterReplaced: true } : {}),
+      });
+      return uc.execute();
+    };
+
     setSaving(true);
     setError(null);
-    const uc = new LogMeterReadingUseCase(db, audit, {
-      householdId,
-      meterType,
-      readingValue: value,
-      readingDate: today,
-      costCents,
-      vehicleId: null,
-      notes: notes.trim() || null,
-    });
-    const result = await uc.execute();
-    setSaving(false);
+    const result = await attempt(false);
+
     if (result.success) {
+      setSaving(false);
       enqueue('Reading saved', 'success');
       navigation.goBack();
-    } else {
-      setError(result.error.message);
+      return;
     }
+
+    if (result.error.code === 'READING_BELOW_PREVIOUS') {
+      // Never set the meterReplaced flag silently — offer the choice in
+      // place and only retry with it if the user explicitly confirms this
+      // is a new/replaced meter.
+      setSaving(false);
+      const confirmed = await confirm({
+        title: 'New or replaced meter?',
+        message: `${result.error.message}\n\nIf you've installed a new or replaced meter, you can log this as its first reading.`,
+        confirmLabel: 'This is a new/replaced meter',
+        cancelLabel: 'Cancel',
+      });
+      if (!confirmed) {
+        setError(result.error.message);
+        return;
+      }
+      setSaving(true);
+      const retryResult = await attempt(true);
+      setSaving(false);
+      if (retryResult.success) {
+        enqueue('Reading saved', 'success');
+        navigation.goBack();
+      } else {
+        setError(retryResult.error.message);
+      }
+      return;
+    }
+
+    setSaving(false);
+    setError(result.error.message);
   };
 
   return (
@@ -195,13 +253,14 @@ export const AddReadingScreen: React.FC<AddReadingScreenProps> = ({ navigation, 
       />
 
       {anomalyWarning ? (
-        <Chip
-          icon="alert"
-          style={[styles.anomalyChip, { backgroundColor: colors.warningContainer }]}
-          textStyle={[styles.anomalyText, { color: colors.warning }]}
+        <Surface
+          style={[styles.anomalySurface, { backgroundColor: colors.warningContainer }]}
+          accessibilityRole="alert"
         >
-          {anomalyWarning}
-        </Chip>
+          <View style={styles.anomalyContent}>
+            <Text style={[styles.anomalyText, { color: colors.warning }]}>{anomalyWarning}</Text>
+          </View>
+        </Surface>
       ) : null}
 
       <TextInput
@@ -248,7 +307,14 @@ const styles = StyleSheet.create({
   label: { fontFamily: 'PlusJakartaSans_600SemiBold' },
   segmented: { marginBottom: spacing.sm },
   input: {},
-  anomalyChip: {},
-  anomalyText: { fontSize: 12, flexShrink: 1 },
+  anomalySurface: {
+    borderRadius: 8,
+    padding: spacing.base,
+    elevation: 1,
+  },
+  anomalyContent: {
+    gap: spacing.xs,
+  },
+  anomalyText: { fontSize: 14, lineHeight: 20 },
   button: { marginTop: spacing.base },
 });

@@ -1,10 +1,11 @@
-import React, { useCallback, useRef } from 'react';
-import { View, StyleSheet, ScrollView } from 'react-native';
-import { List, Switch, Divider, Text, TextInput, Surface } from 'react-native-paper';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { View, StyleSheet, ScrollView, Linking, Platform } from 'react-native';
+import { List, Switch, Text, TextInput, Surface, Button, HelperText } from 'react-native-paper';
 import { NotificationPreferencesRepository } from '../../../infrastructure/notifications/NotificationPreferencesRepository';
 import { LocalNotificationScheduler } from '../../../infrastructure/notifications/LocalNotificationScheduler';
 import * as Notifications from 'expo-notifications';
 import { useNotificationStore } from '../../stores/notificationStore';
+import { rearmBudgetNudges } from '../../boot/eveningLogPrompt';
 import { radius, spacing } from '../../theme/tokens';
 import { useAppTheme } from '../../theme/useAppTheme';
 import { useAppStore } from '../../stores/appStore';
@@ -25,6 +26,33 @@ export const NotificationPreferencesScreen: React.FC<NotificationPreferencesScre
   const debounceTimers = useRef<
     Partial<Record<keyof NotificationPreferences, ReturnType<typeof setTimeout>>>
   >({});
+
+  // UX2-15c: locally-controlled time inputs — allow empty, validate on blur
+  const [hourInput, setHourInput] = useState(String(preferences.eveningLogPromptHour));
+  const [minuteInput, setMinuteInput] = useState(String(preferences.eveningLogPromptMinute));
+  const [hourError, setHourError] = useState<string | null>(null);
+  const [minuteError, setMinuteError] = useState<string | null>(null);
+  // SET-3: these useState initializers only seed the inputs from the store
+  // ONCE, at first mount — but the store hydrates asynchronously (e.g. from
+  // AsyncStorage) after mount, so opening this screen right after cold start
+  // showed defaults that never resynced once the real values loaded. Track
+  // focus so the resync below never clobbers what the user is mid-typing.
+  const [hourFocused, setHourFocused] = useState(false);
+  const [minuteFocused, setMinuteFocused] = useState(false);
+  // Whether the user actually TYPED in the field during this focus. A field
+  // that was only tapped must not be persisted on blur: if the store
+  // hydrated meanwhile, that would write the stale pre-hydration value back
+  // over the real preference.
+  const hourEditedRef = useRef(false);
+  const minuteEditedRef = useRef(false);
+
+  useEffect(() => {
+    if (!hourFocused) setHourInput(String(preferences.eveningLogPromptHour));
+  }, [preferences.eveningLogPromptHour, hourFocused]);
+
+  useEffect(() => {
+    if (!minuteFocused) setMinuteInput(String(preferences.eveningLogPromptMinute));
+  }, [preferences.eveningLogPromptMinute, minuteFocused]);
 
   const updatePref = async (update: Partial<NotificationPreferences>): Promise<void> => {
     // L10 fix: merge against the FRESHEST store state (read via getState()),
@@ -58,6 +86,20 @@ export const NotificationPreferencesScreen: React.FC<NotificationPreferencesScre
       } else {
         await Notifications.cancelScheduledNotificationAsync('month-start').catch(() => {});
       }
+      // VAL2-11: pull-back nudges — `rearmBudgetNudges` reads current
+      // preferences straight back out of the store (already updated above
+      // via `setPreferences`), so it arms whichever of the two is enabled;
+      // an explicitly-disabled one is cancelled here, same pattern as the
+      // other toggles in this screen.
+      if (updated.periodClosingNudgeEnabled || updated.weeklyCheckInNudgeEnabled) {
+        await rearmBudgetNudges();
+      }
+      if (!updated.periodClosingNudgeEnabled) {
+        await scheduler.cancelPeriodClosingNudge();
+      }
+      if (!updated.weeklyCheckInNudgeEnabled) {
+        await scheduler.cancelWeeklyCheckIn();
+      }
     }
   };
 
@@ -90,6 +132,18 @@ export const NotificationPreferencesScreen: React.FC<NotificationPreferencesScre
           <Text variant="bodySmall" style={[styles.permWarningText, { color: colors.warning }]}>
             Notification permissions not granted. Enable in device Settings to receive reminders.
           </Text>
+          {Platform.OS !== 'web' && (
+            <Button
+              mode="outlined"
+              textColor={colors.warning}
+              onPress={() => Linking.openSettings()}
+              accessibilityLabel="Open notification settings"
+              testID="open-notification-settings"
+              style={styles.permWarningButton}
+            >
+              Open settings
+            </Button>
+          )}
         </Surface>
       )}
 
@@ -110,31 +164,104 @@ export const NotificationPreferencesScreen: React.FC<NotificationPreferencesScre
             )}
           />
           {preferences.eveningLogPromptEnabled && (
-            <View style={styles.timeRow}>
-              <TextInput
-                label="Hour (0-23)"
-                value={String(preferences.eveningLogPromptHour)}
-                onChangeText={(v) => {
-                  const n = parseInt(v, 10);
-                  if (!isNaN(n) && n >= 0 && n <= 23)
-                    debouncedUpdatePref({ eveningLogPromptHour: n });
-                }}
-                keyboardType="numeric"
-                mode="outlined"
-                style={[styles.timeInput, { backgroundColor: colors.surface }]}
-              />
-              <TextInput
-                label="Minute (0-59)"
-                value={String(preferences.eveningLogPromptMinute)}
-                onChangeText={(v) => {
-                  const n = parseInt(v, 10);
-                  if (!isNaN(n) && n >= 0 && n <= 59)
-                    debouncedUpdatePref({ eveningLogPromptMinute: n });
-                }}
-                keyboardType="numeric"
-                mode="outlined"
-                style={[styles.timeInput, { backgroundColor: colors.surface }]}
-              />
+            <View>
+              <View style={styles.timeRow}>
+                <View style={{ flex: 1 }}>
+                  <TextInput
+                    label="Hour (0-23)"
+                    value={hourInput}
+                    onChangeText={(v) => {
+                      hourEditedRef.current = true;
+                      setHourInput(v);
+                    }}
+                    onFocus={() => {
+                      hourEditedRef.current = false;
+                      setHourFocused(true);
+                    }}
+                    onBlur={() => {
+                      setHourFocused(false);
+                      if (!hourEditedRef.current) {
+                        setHourError(null);
+                        return;
+                      }
+                      if (hourInput === '') {
+                        setHourError(null);
+                        return;
+                      }
+                      const n = parseInt(hourInput, 10);
+                      if (isNaN(n) || n < 0 || n > 23) {
+                        setHourError('Enter an hour from 0 to 23');
+                      } else {
+                        setHourError(null);
+                        debouncedUpdatePref({ eveningLogPromptHour: n });
+                      }
+                    }}
+                    keyboardType="numeric"
+                    mode="outlined"
+                    style={{ backgroundColor: colors.surface }}
+                    testID="evening-hour-input"
+                  />
+                  {hourError && (
+                    <HelperText type="error" visible testID="hour-error">
+                      {hourError}
+                    </HelperText>
+                  )}
+                </View>
+                <View style={{ flex: 1, marginLeft: 8 }}>
+                  <TextInput
+                    label="Minute (0-59)"
+                    value={minuteInput}
+                    onChangeText={(v) => {
+                      minuteEditedRef.current = true;
+                      setMinuteInput(v);
+                    }}
+                    onFocus={() => {
+                      minuteEditedRef.current = false;
+                      setMinuteFocused(true);
+                    }}
+                    onBlur={() => {
+                      setMinuteFocused(false);
+                      if (!minuteEditedRef.current) {
+                        setMinuteError(null);
+                        return;
+                      }
+                      if (minuteInput === '') {
+                        setMinuteError(null);
+                        return;
+                      }
+                      const n = parseInt(minuteInput, 10);
+                      if (isNaN(n) || n < 0 || n > 59) {
+                        setMinuteError('Enter minutes from 0 to 59');
+                      } else {
+                        setMinuteError(null);
+                        debouncedUpdatePref({ eveningLogPromptMinute: n });
+                      }
+                    }}
+                    keyboardType="numeric"
+                    mode="outlined"
+                    style={{ backgroundColor: colors.surface }}
+                    testID="evening-minute-input"
+                  />
+                  {minuteError && (
+                    <HelperText type="error" visible testID="minute-error">
+                      {minuteError}
+                    </HelperText>
+                  )}
+                </View>
+              </View>
+              {hourInput !== '' && minuteInput !== '' && !hourError && !minuteError && (
+                <Text
+                  variant="bodySmall"
+                  style={[
+                    styles.timePreview,
+                    { color: colors.onSurfaceVariant, marginTop: spacing.sm },
+                  ]}
+                  testID="time-preview"
+                >
+                  Reminder at {String(parseInt(hourInput, 10)).padStart(2, '0')}:
+                  {String(parseInt(minuteInput, 10)).padStart(2, '0')}
+                </Text>
+              )}
             </View>
           )}
         </Surface>
@@ -181,8 +308,8 @@ export const NotificationPreferencesScreen: React.FC<NotificationPreferencesScre
         </List.Subheader>
         <Surface style={[styles.section, { backgroundColor: colors.surface }]} elevation={0}>
           <List.Item
-            title="Month-start pre-flight"
-            description={`Reminder on payday (day ${paydayDay}) to fill envelopes`}
+            title="Payday reminder"
+            description="A nudge on payday to set up the month's budget."
             right={() => (
               <Switch
                 value={preferences.monthStartPreflightEnabled}
@@ -191,31 +318,48 @@ export const NotificationPreferencesScreen: React.FC<NotificationPreferencesScre
               />
             )}
           />
-          <Divider />
-          {/*
-            L9 fix: envelopeWarningEnabled was a fully inert toggle — persisted
-            but never read by any scheduler or notify-event call (no overspend
-            alert mechanism exists yet, local or remote). Rather than leave a
-            control that silently does nothing (a user enabling it believed
-            they'd be alerted and never would be), it's disabled with an
-            honest "coming soon" description until a real overspend-alert path
-            is built. It intentionally still reads/displays the persisted
-            preference value (so a future wiring pass doesn't need a data
-            migration) but cannot be toggled.
-          */}
           <List.Item
-            title="Envelope overspend warning"
-            description="Coming soon — not yet wired to an alert"
+            title="Payday countdown"
+            description="A nudge 3 days before payday with how much is left across your envelopes."
             right={() => (
               <Switch
-                value={preferences.envelopeWarningEnabled}
-                onValueChange={(v) => updatePref({ envelopeWarningEnabled: v })}
-                disabled
+                value={preferences.periodClosingNudgeEnabled}
+                onValueChange={(v) => updatePref({ periodClosingNudgeEnabled: v })}
                 color={colors.primary}
-                testID="envelope-warning-switch"
+                testID="period-closing-nudge-toggle"
               />
             )}
-            testID="envelope-warning-item"
+          />
+          <List.Item
+            title="Weekly check-in"
+            description="Every Sunday, a summary of what you spent this week and how many envelopes are on track."
+            right={() => (
+              <Switch
+                value={preferences.weeklyCheckInNudgeEnabled}
+                onValueChange={(v) => updatePref({ weeklyCheckInNudgeEnabled: v })}
+                color={colors.primary}
+                testID="weekly-checkin-nudge-toggle"
+              />
+            )}
+          />
+        </Surface>
+      </List.Section>
+
+      <List.Section>
+        <List.Subheader style={[styles.subheader, { color: colors.onSurfaceVariant }]}>
+          Household Activity
+        </List.Subheader>
+        <Surface style={[styles.section, { backgroundColor: colors.surface }]} elevation={0}>
+          <List.Item
+            title="Household activity"
+            description="Push your partner when you log a transaction, go over budget, or confirm a slip. There is no server-side receiving preference yet — this only controls what THIS device sends."
+            right={() => (
+              <Switch
+                value={preferences.householdActivityEnabled}
+                onValueChange={(v) => updatePref({ householdActivityEnabled: v })}
+                color={colors.primary}
+              />
+            )}
           />
         </Surface>
       </List.Section>
@@ -232,6 +376,7 @@ const styles = StyleSheet.create({
     marginBottom: spacing.base,
   },
   permWarningText: {},
+  permWarningButton: { marginTop: spacing.sm },
   subheader: { letterSpacing: 1 },
   section: { borderRadius: radius.md, marginBottom: spacing.sm },
   timeRow: {
@@ -240,7 +385,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.base,
     paddingBottom: spacing.sm,
   },
-  timeInput: { flex: 1 },
+  timePreview: {},
   dayRow: { paddingHorizontal: spacing.base, paddingBottom: spacing.sm },
   dayInput: {},
 });

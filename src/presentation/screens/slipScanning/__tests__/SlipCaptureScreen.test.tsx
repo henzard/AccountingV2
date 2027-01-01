@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, waitFor } from '@testing-library/react-native';
+import { render, waitFor, fireEvent } from '@testing-library/react-native';
 
 const mockNavigate = jest.fn();
 
@@ -112,5 +112,77 @@ describe('SlipCaptureScreen', () => {
   it('shows daily counter', () => {
     const { getByTestId } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
     expect(getByTestId('daily-counter')).toBeTruthy();
+  });
+
+  it('shutter button has accessibility label "Take photo"', () => {
+    const { getByLabelText } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
+    expect(getByLabelText('Take photo')).toBeTruthy();
+  });
+
+  it('shutter button has correct accessibility state when disabled', () => {
+    mockIsOnline = false;
+    const { getByLabelText } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
+    const shutter = getByLabelText('Take photo');
+    expect(shutter.props.accessibilityState?.disabled).toBe(true);
+  });
+
+  it('done button has accessibility label based on photo count', () => {
+    const { getByLabelText } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
+    expect(getByLabelText('Process 0 photos')).toBeTruthy();
+  });
+
+  it('done button has correct accessibility state when disabled', () => {
+    const { getByLabelText } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
+    const done = getByLabelText('Process 0 photos');
+    expect(done.props.accessibilityState?.disabled).toBe(true);
+  });
+
+  it('grant permission button has accessibility label', () => {
+    (useCameraPermissions as jest.Mock).mockReturnValue([
+      { granted: false, canAskAgain: true },
+      jest.fn().mockResolvedValue({ granted: true }),
+    ]);
+    const { getByLabelText } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
+    expect(getByLabelText('Grant camera permission')).toBeTruthy();
+  });
+
+  it('open settings button has accessibility label', () => {
+    (useCameraPermissions as jest.Mock).mockReturnValue([
+      { granted: false, canAskAgain: false },
+      jest.fn(),
+    ]);
+    const { getByLabelText } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
+    expect(getByLabelText('Open device settings to grant camera permission')).toBeTruthy();
+  });
+
+  it('shows a "Log manually instead" escape hatch when permission is not granted (web has no way to grant camera access)', () => {
+    (useCameraPermissions as jest.Mock).mockReturnValue([
+      { granted: false, canAskAgain: true },
+      jest.fn().mockResolvedValue({ granted: true }),
+    ]);
+    const { getByTestId, getByLabelText } = render(
+      <SlipCaptureScreen householdId="hh-1" createdBy="user-1" />,
+    );
+    expect(getByTestId('log-manually-instead')).toBeTruthy();
+    expect(getByLabelText('Log manually instead')).toBeTruthy();
+  });
+
+  it('"Log manually instead" navigates to AddTransaction with no params, same as the offline banner escape hatch', () => {
+    (useCameraPermissions as jest.Mock).mockReturnValue([
+      { granted: false, canAskAgain: true },
+      jest.fn().mockResolvedValue({ granted: true }),
+    ]);
+    const { getByTestId } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
+    fireEvent.press(getByTestId('log-manually-instead'));
+    expect(mockNavigate).toHaveBeenCalledWith('AddTransaction');
+  });
+
+  it('also shows "Log manually instead" when canAskAgain is false (web shim reports true forever, but cover both)', () => {
+    (useCameraPermissions as jest.Mock).mockReturnValue([
+      { granted: false, canAskAgain: false },
+      jest.fn(),
+    ]);
+    const { getByTestId } = render(<SlipCaptureScreen householdId="hh-1" createdBy="user-1" />);
+    expect(getByTestId('log-manually-instead')).toBeTruthy();
   });
 });

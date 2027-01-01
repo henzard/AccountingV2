@@ -9,13 +9,15 @@ import { useSyncStore } from '../../stores/syncStore';
 import { useToastStore } from '../../stores/toastStore';
 import { fontSize, radius } from '../../theme/tokens';
 import { useAppTheme } from '../../theme/useAppTheme';
+import { format } from 'date-fns';
 
 const MAX_FRAMES = 5;
 const DAILY_LIMIT = 25;
 const COACHMARK_KEY = 'slip_capture_coachmark_shown';
 const DAILY_COUNT_KEY = '@slip:daily_count';
 
-const todayKey = (): string => new Date().toISOString().slice(0, 10);
+// Local calendar day: the UTC date is still "yesterday" until 02:00 in South Africa.
+const todayKey = (): string => format(new Date(), 'yyyy-MM-dd');
 
 export type SlipCaptureScreenProps = {
   householdId: string;
@@ -95,19 +97,38 @@ export function SlipCaptureScreen({
     }
   }, [cameraRef, frames, isOnline, dailyCount, showCoachmark, dismissCoachmark, enqueue]);
 
-  const removeFrame = useCallback((idx: number): void => {
-    setPendingDelete(idx);
-    const handle = setTimeout(() => {
-      timeoutsRef.current.delete(handle);
-      setPendingDelete(null);
-      setFrames((prev) => prev.filter((_, i) => i !== idx));
-    }, 3000);
-    timeoutsRef.current.add(handle);
+  const pendingDeleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelPendingDelete = useCallback((): void => {
+    const handle = pendingDeleteTimerRef.current;
+    if (handle === null) return;
+    clearTimeout(handle);
+    timeoutsRef.current.delete(handle);
+    pendingDeleteTimerRef.current = null;
   }, []);
 
+  const removeFrame = useCallback(
+    (idx: number): void => {
+      cancelPendingDelete();
+      setPendingDelete(idx);
+      const handle = setTimeout(() => {
+        timeoutsRef.current.delete(handle);
+        pendingDeleteTimerRef.current = null;
+        setPendingDelete(null);
+        setFrames((prev) => prev.filter((_, i) => i !== idx));
+      }, 3000);
+      pendingDeleteTimerRef.current = handle;
+      timeoutsRef.current.add(handle);
+    },
+    [cancelPendingDelete],
+  );
+
+  // Undo must cancel the timer, not just hide the Undo button: it used to
+  // leave the timer running, so the photo was removed 3s later anyway.
   const undoDelete = useCallback((): void => {
+    cancelPendingDelete();
     setPendingDelete(null);
-  }, []);
+  }, [cancelPendingDelete]);
 
   const handleDone = useCallback((): void => {
     if (frames.length === 0) return;
@@ -134,6 +155,8 @@ export function SlipCaptureScreen({
             style={[styles.permissionButton, { backgroundColor: colors.primary }]}
             onPress={requestPermission}
             testID="request-permission"
+            accessibilityRole="button"
+            accessibilityLabel="Grant camera permission"
           >
             <Text style={{ color: colors.onPrimary }}>Grant Permission</Text>
           </TouchableOpacity>
@@ -142,10 +165,31 @@ export function SlipCaptureScreen({
             style={[styles.permissionButton, { backgroundColor: colors.primary }]}
             onPress={() => Linking.openSettings()}
             testID="open-settings"
+            accessibilityRole="button"
+            accessibilityLabel="Open device settings to grant camera permission"
           >
             <Text style={{ color: colors.onPrimary }}>Open Settings</Text>
           </TouchableOpacity>
         )}
+        {/* On web, expo-camera's shim reports canAskAgain: true forever, so a
+            desktop user with no webcam (or who denied access) would otherwise
+            be stuck here with no way forward. Mirrors the offline banner's
+            manual-entry escape hatch below: same nav target, no params. */}
+        <TouchableOpacity
+          style={[
+            styles.permissionButton,
+            styles.logManuallyPermissionButton,
+            { backgroundColor: colors.secondary },
+          ]}
+          onPress={() =>
+            (navigation as unknown as { navigate: (s: string) => void }).navigate('AddTransaction')
+          }
+          testID="log-manually-instead"
+          accessibilityRole="button"
+          accessibilityLabel="Log manually instead"
+        >
+          <Text style={{ color: colors.onSecondary }}>Log Manually Instead</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -183,6 +227,9 @@ export function SlipCaptureScreen({
                   onPress={undoDelete}
                   style={[styles.undoButton, { backgroundColor: colors.warning }]}
                   testID={`undo-delete-${idx}`}
+                  accessibilityRole="button"
+                  accessibilityLabel="Undo delete"
+                  hitSlop={OVERLAY_HIT_SLOP}
                 >
                   <Text style={styles.overlayButtonText}>Undo</Text>
                 </TouchableOpacity>
@@ -191,6 +238,9 @@ export function SlipCaptureScreen({
                   onPress={() => removeFrame(idx)}
                   style={styles.deleteButton}
                   testID={`delete-frame-${idx}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove photo ${idx + 1}`}
+                  hitSlop={OVERLAY_HIT_SLOP}
                 >
                   <Text style={styles.overlayButtonText}>✕</Text>
                 </TouchableOpacity>
@@ -210,6 +260,9 @@ export function SlipCaptureScreen({
           onPress={takePicture}
           disabled={shutterDisabled}
           testID="shutter-button"
+          accessibilityRole="button"
+          accessibilityLabel="Take photo"
+          accessibilityState={{ disabled: shutterDisabled }}
         />
         {frames.length > 0 && !shutterDisabled && (
           <TouchableOpacity
@@ -217,6 +270,9 @@ export function SlipCaptureScreen({
             onPress={takePicture}
             disabled={shutterDisabled}
             testID="add-page-button"
+            accessibilityRole="button"
+            accessibilityLabel="Add another page"
+            accessibilityState={{ disabled: shutterDisabled }}
           >
             <Text style={[styles.controlButtonText, { color: colors.onSecondary }]}>+ Page</Text>
           </TouchableOpacity>
@@ -229,6 +285,9 @@ export function SlipCaptureScreen({
           onPress={handleDone}
           disabled={frames.length === 0}
           testID="done-button"
+          accessibilityRole="button"
+          accessibilityLabel={`Process ${frames.length} photo${frames.length !== 1 ? 's' : ''}`}
+          accessibilityState={{ disabled: frames.length === 0 }}
         >
           <Text
             style={[
@@ -274,6 +333,10 @@ export function SlipCaptureScreen({
   );
 }
 
+// The overlay ✕ / Undo stay small so they don't hide the 64×72 thumbnail;
+// hitSlop extends the touch target to ~44dp instead of growing the view.
+const OVERLAY_HIT_SLOP = { top: 12, bottom: 12, left: 12, right: 12 };
+
 const styles = StyleSheet.create({
   // Camera viewport is intentionally black (#000) — do not theme
   container: { flex: 1, backgroundColor: '#000' },
@@ -284,6 +347,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     borderRadius: radius.md,
   },
+  logManuallyPermissionButton: { marginTop: 12 },
   counterRow: { padding: 8, alignItems: 'center' },
   // Counter text on black camera background — white is intentional
   counterText: { color: '#fff', fontSize: 14 },

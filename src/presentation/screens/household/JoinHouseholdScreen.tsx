@@ -22,7 +22,13 @@ import type { JoinHouseholdScreenProps } from '../../navigation/types';
 
 const restoreService = new RestoreService(db, supabase);
 
-export const JoinHouseholdScreen: React.FC<JoinHouseholdScreenProps> = () => {
+// SEC2-2(d): existing invitations minted before 0015_security_followups.sql
+// are 6 characters; new ones are 10. Both must be accepted — never assume a
+// fixed length.
+const MIN_INVITE_CODE_LENGTH = 6;
+const MAX_INVITE_CODE_LENGTH = 10;
+
+export const JoinHouseholdScreen: React.FC<JoinHouseholdScreenProps> = ({ navigation }) => {
   const { colors } = useAppTheme();
   const session = useAppStore((s) => s.session);
   const setHouseholdId = useAppStore((s) => s.setHouseholdId);
@@ -34,16 +40,32 @@ export const JoinHouseholdScreen: React.FC<JoinHouseholdScreenProps> = () => {
 
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(false);
+  // F1 (round 6): HOUSEHOLD_RESTORE_FAILED means the join DID succeed
+  // server-side and only the download of the household is missing. A toast
+  // that disappears leaves the user staring at the join form with a code
+  // that now reads as "already used" — so the retry lives on the screen.
+  const [restoreFailed, setRestoreFailed] = useState<string | null>(null);
 
   const handleJoin = async (): Promise<void> => {
     if (!session) return;
     const trimmedCode = code.trim().toUpperCase();
-    if (trimmedCode.length !== 6) {
-      enqueue('Please enter a 6-character invite code', 'error');
+    // SEC2-2(d): invite codes lengthened from 6 to 10 characters
+    // (create_invitation, 0015_security_followups.sql). Existing 6-char
+    // codes must keep working, so this checks a range rather than an exact
+    // length — never assume a fixed code length.
+    if (
+      trimmedCode.length < MIN_INVITE_CODE_LENGTH ||
+      trimmedCode.length > MAX_INVITE_CODE_LENGTH
+    ) {
+      enqueue(
+        `Please enter a ${MIN_INVITE_CODE_LENGTH}- to ${MAX_INVITE_CODE_LENGTH}-character invite code`,
+        'error',
+      );
       return;
     }
 
     setLoading(true);
+    setRestoreFailed(null);
 
     let result;
     try {
@@ -60,9 +82,18 @@ export const JoinHouseholdScreen: React.FC<JoinHouseholdScreenProps> = () => {
     }
 
     if (!result.success) {
+      if (result.error.code === 'HOUSEHOLD_RESTORE_FAILED') {
+        // Keep the code in the input: re-running execute() with it is
+        // exactly what finishes the join (AcceptInviteUseCase resumes from
+        // the membership row it already wrote).
+        setRestoreFailed(result.error.message);
+        return;
+      }
       enqueue(result.error.message, 'error');
       return;
     }
+
+    setRestoreFailed(null);
 
     setHouseholdId(result.data.id);
     setPaydayDay(result.data.paydayDay);
@@ -76,7 +107,12 @@ export const JoinHouseholdScreen: React.FC<JoinHouseholdScreenProps> = () => {
     }
 
     enqueue('Joined household', 'success');
-    // RootNavigator reacts automatically when householdId + onboardingCompleted are set.
+
+    // Navigate back to Main if opened as a root screen (can go back).
+    // If opened as a gate flow, RootNavigator handles the transition.
+    if (navigation.canGoBack()) {
+      navigation.reset({ index: 0, routes: [{ name: 'Main' }] });
+    }
   };
 
   return (
@@ -86,7 +122,7 @@ export const JoinHouseholdScreen: React.FC<JoinHouseholdScreenProps> = () => {
     >
       <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
         <Text variant="bodyMedium" style={[styles.description, { color: colors.onSurfaceVariant }]}>
-          Enter the 6-character code shared by your household member.
+          Enter the invite code shared by your household member.
         </Text>
 
         <TextInput
@@ -95,7 +131,7 @@ export const JoinHouseholdScreen: React.FC<JoinHouseholdScreenProps> = () => {
           onChangeText={(t) => setCode(t.toUpperCase())}
           autoCapitalize="characters"
           autoCorrect={false}
-          maxLength={6}
+          maxLength={MAX_INVITE_CODE_LENGTH}
           mode="outlined"
           style={[styles.input, { backgroundColor: colors.surface }]}
           disabled={loading}
@@ -105,13 +141,40 @@ export const JoinHouseholdScreen: React.FC<JoinHouseholdScreenProps> = () => {
           mode="contained"
           onPress={handleJoin}
           loading={loading}
-          disabled={loading || code.trim().length !== 6}
+          disabled={
+            loading ||
+            code.trim().length < MIN_INVITE_CODE_LENGTH ||
+            code.trim().length > MAX_INVITE_CODE_LENGTH
+          }
           style={styles.button}
           contentStyle={styles.buttonContent}
           testID="join-household-btn"
         >
           Join Household
         </Button>
+
+        {restoreFailed !== null && (
+          <>
+            <Text
+              variant="bodyMedium"
+              style={[styles.restoreError, { color: colors.error }]}
+              testID="join-restore-failed-message"
+            >
+              {restoreFailed}
+            </Text>
+            <Button
+              mode="outlined"
+              onPress={handleJoin}
+              loading={loading}
+              disabled={loading}
+              style={styles.button}
+              contentStyle={styles.buttonContent}
+              testID="join-retry-btn"
+            >
+              Try again
+            </Button>
+          </>
+        )}
       </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -122,6 +185,7 @@ const styles = StyleSheet.create({
   container: { flexGrow: 1, padding: spacing.xl, gap: spacing.base },
   description: { marginBottom: spacing.base },
   input: {},
+  restoreError: { marginTop: spacing.base },
   button: { marginTop: spacing.sm },
   buttonContent: { paddingVertical: spacing.xs },
 });

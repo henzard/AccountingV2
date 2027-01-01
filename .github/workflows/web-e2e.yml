@@ -11,7 +11,14 @@ on:
 
 jobs:
   web-e2e:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: GitHub rolled `latest` to Ubuntu 26.04 and
+    # `npx playwright install chromium` fails outright on it with "Playwright
+    # does not support chromium on ubuntu26.04-x64" (playwright 1.56.1 ships no
+    # browser build for that image). That red-lit every PR without a single
+    # line of app code changing. Same reasoning as the pinned supabase CLI in
+    # ci.yml: a release gate should not float its toolchain. Revisit when
+    # Playwright is bumped to a version that publishes 26.04 builds.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 

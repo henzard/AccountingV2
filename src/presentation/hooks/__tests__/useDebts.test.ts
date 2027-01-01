@@ -10,10 +10,21 @@ jest.mock('../../../data/local/db', () => ({
   },
 }));
 
+// Real `and`/`eq`/`isNull` (only `db` above is faked) so the WHERE clause
+// built by the hook is a real drizzle SQL descriptor — `isNull` is wrapped
+// so a test can assert the hook actually asked for `deletedAt IS NULL` on
+// the `debts` table, not just that SOME where clause was built.
+jest.mock('drizzle-orm', () => {
+  const actual = jest.requireActual('drizzle-orm');
+  return { ...actual, isNull: jest.fn(actual.isNull) };
+});
+
 mockFrom.mockReturnValue({ where: mockWhere });
 mockWhere.mockReturnValue({ orderBy: mockOrderBy });
 
+import { isNull } from 'drizzle-orm';
 import { useDebts } from '../useDebts';
+import { debts as debtsTable } from '../../../data/local/schema';
 import type { DebtEntity } from '../../../domain/debtSnowball/DebtEntity';
 
 const HOUSEHOLD = 'hh-1';
@@ -74,6 +85,17 @@ describe('useDebts', () => {
 
     expect(result.current.debts).toEqual([]);
     expect(result.current.loading).toBe(false);
+  });
+
+  it('excludes soft-deleted debts (filters on debts.deletedAt IS NULL)', async () => {
+    mockOrderBy.mockResolvedValue([makeDebt()]);
+
+    const { result } = renderHook(() => useDebts(HOUSEHOLD));
+    await act(async () => {
+      await result.current.reload();
+    });
+
+    expect(isNull).toHaveBeenCalledWith(debtsTable.deletedAt);
   });
 
   it('sets error when fetch throws Error', async () => {
@@ -165,5 +187,46 @@ describe('useDebts', () => {
     });
 
     expect(result.current.loading).toBe(false);
+  });
+});
+
+describe('useDebts \u2014 loading vs refreshing (REG-9)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFrom.mockReturnValue({ where: mockWhere });
+    mockWhere.mockReturnValue({ orderBy: mockOrderBy });
+  });
+
+  it('keeps `loading` false (and flips `refreshing`) on a reload after the first', async () => {
+    const debt = makeDebt();
+    mockOrderBy.mockResolvedValue([debt]);
+    const { result } = renderHook(() => useDebts(HOUSEHOLD));
+
+    await act(async () => {
+      await result.current.reload();
+    });
+    expect(result.current.debts).toEqual([debt]);
+
+    let release: ((rows: unknown[]) => void) | null = null;
+    mockOrderBy.mockReturnValue(
+      new Promise((r) => {
+        release = r;
+      }),
+    );
+    let pending: Promise<void>;
+    act(() => {
+      pending = result.current.reload();
+    });
+
+    // A sync round must not blank the debt list.
+    expect(result.current.loading).toBe(false);
+    expect(result.current.refreshing).toBe(true);
+    expect(result.current.debts).toEqual([debt]);
+
+    await act(async () => {
+      release!([debt]);
+      await pending!;
+    });
+    expect(result.current.refreshing).toBe(false);
   });
 });

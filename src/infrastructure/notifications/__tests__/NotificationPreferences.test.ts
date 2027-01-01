@@ -33,6 +33,19 @@ describe('NotificationPreferences', () => {
       expect(DEFAULT_NOTIFICATION_PREFERENCES.envelopeWarningEnabled).toBe(true);
     });
 
+    it('has householdActivityEnabled set to true', () => {
+      expect(DEFAULT_NOTIFICATION_PREFERENCES.householdActivityEnabled).toBe(true);
+    });
+
+    // VAL2-11: pull-back nudges, default ON.
+    it('has periodClosingNudgeEnabled set to true', () => {
+      expect(DEFAULT_NOTIFICATION_PREFERENCES.periodClosingNudgeEnabled).toBe(true);
+    });
+
+    it('has weeklyCheckInNudgeEnabled set to true', () => {
+      expect(DEFAULT_NOTIFICATION_PREFERENCES.weeklyCheckInNudgeEnabled).toBe(true);
+    });
+
     it('satisfies NotificationPreferences interface shape', () => {
       const prefs: NotificationPreferences = DEFAULT_NOTIFICATION_PREFERENCES;
       const expectedKeys = [
@@ -43,6 +56,9 @@ describe('NotificationPreferences', () => {
         'meterReadingReminderDay',
         'monthStartPreflightEnabled',
         'envelopeWarningEnabled',
+        'periodClosingNudgeEnabled',
+        'weeklyCheckInNudgeEnabled',
+        'householdActivityEnabled',
       ];
       expect(Object.keys(prefs).sort()).toEqual(expectedKeys.sort());
     });

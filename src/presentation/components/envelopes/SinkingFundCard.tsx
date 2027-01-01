@@ -10,7 +10,22 @@ import type { EnvelopeEntity } from '../../../domain/envelopes/EnvelopeEntity';
 
 interface SinkingFundCardProps {
   envelope: EnvelopeEntity;
+  /**
+   * Money actually saved in this fund, derived from the contribution ledger
+   * (`getPersistentEnvelopeSavedCents`). It is a required prop rather than
+   * something the card derives, because `envelope.allocatedCents` is the
+   * MONTHLY contribution: passing it as "saved" — which this card used to do
+   * for BOTH figures — made every fund read the same amount forever and
+   * declared any goal with one month's allocation "on track".
+   */
+  savedCents: number;
   onPress?: () => void;
+  /**
+   * Opens the manual saved-balance correction. Optional because only screens
+   * that own a household id and a period (and can therefore write the
+   * adjustment) offer it — the card itself never writes.
+   */
+  onAdjustSaved?: () => void;
   testID?: string;
 }
 
@@ -18,7 +33,9 @@ const projector = new SinkingFundProjector();
 
 export function SinkingFundCard({
   envelope,
+  savedCents,
   onPress,
+  onAdjustSaved,
   testID,
 }: SinkingFundCardProps): React.JSX.Element {
   const { colors } = useAppTheme();
@@ -26,9 +43,11 @@ export function SinkingFundCard({
   const projection =
     envelope.targetAmountCents != null && envelope.targetDate != null
       ? projector.project({
-          savedCents: envelope.allocatedCents,
+          savedCents,
           targetAmountCents: envelope.targetAmountCents,
           targetDate: envelope.targetDate,
+          // The monthly rate the goal is being funded at — this IS
+          // `allocatedCents`, one period's contribution.
           currentMonthlyCents: envelope.allocatedCents,
         })
       : null;
@@ -57,7 +76,7 @@ export function SinkingFundCard({
           <>
             <View style={styles.amountRow}>
               <Text variant="headlineSmall" style={{ color: colors.onSurface }}>
-                {formatCurrency(envelope.allocatedCents)}
+                {formatCurrency(savedCents)}
               </Text>
               <Text style={[styles.target, { color: colors.onSurfaceVariant }]}>
                 {' of '}
@@ -95,6 +114,19 @@ export function SinkingFundCard({
             </View>
           </>
         )}
+
+        {onAdjustSaved && (
+          <TouchableOpacity
+            onPress={onAdjustSaved}
+            accessibilityRole="button"
+            accessibilityLabel={`Adjust saved amount for ${envelope.name}`}
+            testID={`sinking-fund-adjust-${envelope.id}`}
+            style={styles.adjustRow}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <Text style={[styles.meta, { color: colors.primary }]}>Adjust saved amount</Text>
+          </TouchableOpacity>
+        )}
       </Surface>
     </TouchableOpacity>
   );
@@ -126,6 +158,7 @@ const styles = StyleSheet.create({
     marginBottom: spacing.xs,
   },
   fill: { height: 6, borderRadius: radius.full },
+  adjustRow: { marginTop: spacing.sm, minHeight: 32, justifyContent: 'center' },
   footer: { flexDirection: 'row', justifyContent: 'space-between' },
   meta: { fontSize: fontSize.sm },
 });

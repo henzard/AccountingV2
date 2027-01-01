@@ -12,6 +12,10 @@ import { render, fireEvent, waitFor } from '@testing-library/react-native';
 
 // ─── Navigation mock ──────────────────────────────────────────────────────────
 const mockGoBack = jest.fn();
+jest.mock('../../../boot/eveningLogPrompt', () => ({
+  rearmEveningLogPrompt: jest.fn().mockResolvedValue(undefined),
+  rearmBudgetNudges: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock('@react-navigation/native', () => ({
   ...jest.requireActual('@react-navigation/native'),
   useNavigation: () => ({ goBack: mockGoBack }),
@@ -118,12 +122,29 @@ jest.mock('../../../../data/local/db', () => ({
   },
 }));
 
+jest.mock('../../../../infrastructure/notifications/HouseholdNotifier', () => ({
+  householdNotifier: { notifyHousehold: jest.fn() },
+}));
+
 // spentCents is derived from the ledger (getEnvelopeSpentCents), not a stored
 // column — mocked so setupDbChain's row fixtures (which already carry a
 // `spentCents` value) flow straight through unchanged.
 jest.mock('../../../../data/local/balances/EnvelopeBalanceQuery', () => ({
   getEnvelopeSpentCents: jest.fn(),
   envelopeScopeCondition: jest.fn(() => 'scope-condition'),
+}));
+
+// ─── usePersistentEnvelopeSavings mock ────────────────────────────────────────
+// REG-8/VAL2-2: a persistent envelope's balance comes from this hook, not
+// allocatedCents/spentCents — none of this file's fixtures are persistent
+// envelopes, so an empty map is enough here.
+jest.mock('../../../hooks/usePersistentEnvelopeSavings', () => ({
+  usePersistentEnvelopeSavings: jest.fn(() => ({
+    savedCentsByEnvelopeId: new Map(),
+    loading: false,
+    error: null,
+    reload: jest.fn(),
+  })),
 }));
 
 // ─── AuditLogger mock ─────────────────────────────────────────────────────────
@@ -161,6 +182,7 @@ jest.mock('drizzle-orm', () => ({
   and: jest.fn((...args: unknown[]) => args),
   eq: jest.fn((col: unknown, val: unknown) => ({ col, val })),
   ne: jest.fn((col: unknown, val: unknown) => ({ col, val })),
+  isNull: jest.fn((col: unknown) => ({ isNull: col })),
 }));
 
 // ─── Schema mock ──────────────────────────────────────────────────────────────
@@ -180,6 +202,7 @@ jest.mock('../../../../data/local/schema', () => ({
 import { ne } from 'drizzle-orm';
 import { AddTransactionScreen } from '../AddTransactionScreen';
 import { getEnvelopeSpentCents } from '../../../../data/local/balances/EnvelopeBalanceQuery';
+import { formatCurrency } from '../../../utils/currency';
 
 // Get the mocked db after import so we can configure it per test
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -269,12 +292,15 @@ describe('AddTransactionScreen', () => {
     expect(getByText('Groceries')).toBeTruthy();
     expect(getByText('Transport')).toBeTruthy();
 
-    // Verify balance text: allocated=1000 spent=200 → balance=800 cents → R8.00 left
+    // Verify balance text: allocated=1000 spent=200 → balance=800 cents,
+    // formatted via the shared formatCurrency util (not hand-typed — its
+    // separators are locale-dependent, e.g. a comma decimal / NBSP thousands
+    // separator under en-ZA).
     expect(getByTestId('envelope-balance-env-1')).toBeTruthy();
-    expect(getByText('R8.00 left')).toBeTruthy();
+    expect(getByText(`${formatCurrency(800)} left`)).toBeTruthy();
 
-    // Transport: 500-500=0 → R0.00 left
-    expect(getByText('R0.00 left')).toBeTruthy();
+    // Transport: 500-500=0
+    expect(getByText(`${formatCurrency(0)} left`)).toBeTruthy();
   });
 
   it('excludes income envelopes from picker (db query uses ne filter)', () => {
@@ -380,5 +406,52 @@ describe('AddTransactionScreen', () => {
       expect.anything(),
       expect.objectContaining({ amountCents: 150 }),
     );
+  });
+
+  // VAL-6/DB-7 — a successful CREATE wakes the household; an edit must not.
+  describe('household notification on save', () => {
+    it('notifies the household after a successful create, with typed fields only', async () => {
+      const {
+        householdNotifier,
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+      } = require('../../../../infrastructure/notifications/HouseholdNotifier');
+      (householdNotifier.notifyHousehold as jest.Mock).mockClear();
+
+      setupDbChain([
+        {
+          id: 'env-1',
+          name: 'Groceries',
+          allocatedCents: 1_000_000,
+          spentCents: 0,
+          envelopeType: 'spending',
+        },
+      ]);
+
+      const { getByText, getByTestId } = render(<AddTransactionScreen {...makeNavProps()} />);
+
+      await waitFor(() => {
+        fireEvent.changeText(getByTestId('amount-input'), '25.00');
+        fireEvent.press(getByText('Record Transaction'));
+        expect(mockExecute).toHaveBeenCalled();
+      });
+
+      await waitFor(() => {
+        // SEC2-12: no caller-authored title/body — notify-event renders the
+        // words from these typed fields server-side.
+        expect(householdNotifier.notifyHousehold).toHaveBeenCalledWith({
+          kind: 'transaction_created',
+          householdId: expect.any(String),
+          senderId: expect.any(String),
+          amountCents: 2500,
+          envelopeName: 'Groceries',
+          payee: undefined,
+        });
+      });
+      // Logged today, so the evening "log your spending" window is re-armed.
+      const { rearmEveningLogPrompt } = jest.requireMock('../../../boot/eveningLogPrompt') as {
+        rearmEveningLogPrompt: jest.Mock;
+      };
+      expect(rearmEveningLogPrompt).toHaveBeenCalled();
+    });
   });
 });

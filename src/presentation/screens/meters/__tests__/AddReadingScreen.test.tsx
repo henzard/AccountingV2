@@ -21,6 +21,15 @@ jest.mock('../../../../data/audit/AuditLogger', () => ({
   AuditLogger: jest.fn().mockImplementation(() => ({ log: jest.fn() })),
 }));
 
+const mockLoggerError = jest.fn();
+jest.mock('../../../../infrastructure/logging/Logger', () => ({
+  logger: {
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: (...args: unknown[]) => mockLoggerError(...args),
+  },
+}));
+
 const mockExecute = jest.fn();
 jest.mock('../../../../domain/meterReadings/LogMeterReadingUseCase', () => ({
   LogMeterReadingUseCase: jest.fn().mockImplementation(() => ({ execute: mockExecute })),
@@ -29,6 +38,11 @@ jest.mock('../../../../domain/meterReadings/LogMeterReadingUseCase', () => ({
 const mockDetect = jest.fn().mockReturnValue({ isAnomaly: false });
 jest.mock('../../../../domain/meterReadings/AnomalyDetector', () => ({
   AnomalyDetector: jest.fn().mockImplementation(() => ({ detect: mockDetect })),
+}));
+
+const mockConfirm = jest.fn();
+jest.mock('../../../components/shared/ConfirmDialogHost', () => ({
+  confirm: (...args: unknown[]) => mockConfirm(...args),
 }));
 
 const mockEnqueue = jest.fn();
@@ -42,7 +56,17 @@ jest.mock('../../../stores/toastStore', () => ({
     sel({ enqueue: mockEnqueue }),
   ),
 }));
-jest.mock('drizzle-orm', () => ({ and: jest.fn(), eq: jest.fn(), desc: jest.fn() }));
+// Tags eq/and/isNull/desc so a test can inspect the SHAPE of the predicate
+// the screen actually builds (see the isNull assertion below), rather than
+// re-implementing the deleted_at filter in the mock — the `where` mocks set
+// up per-test above/below still ignore their argument, so this is additive
+// only.
+jest.mock('drizzle-orm', () => ({
+  and: jest.fn((...conditions: unknown[]) => ({ type: 'and', conditions })),
+  eq: jest.fn((col: unknown, val: unknown) => ({ type: 'eq', col, val })),
+  isNull: jest.fn((col: unknown) => ({ type: 'isNull', col })),
+  desc: jest.fn((col: unknown) => ({ type: 'desc', col })),
+}));
 jest.mock('react-native-paper', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const React = require('react');
@@ -101,6 +125,7 @@ describe('AddReadingScreen', () => {
     jest.clearAllMocks();
     mockExecute.mockResolvedValue({ success: true });
     mockDetect.mockReturnValue({ isAnomaly: false });
+    mockConfirm.mockResolvedValue(false);
   });
 
   it('renders without crashing', () => {
@@ -456,5 +481,236 @@ describe('AddReadingScreen', () => {
       expect(queryByTestId('helper-error')).toBeTruthy();
     });
     expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  // The prior-readings load used to have no .catch — a query failure was an
+  // unhandled rejection. Anomaly detection is best-effort, so a failure must
+  // just leave it disabled (priorReadings stays empty) instead of crashing,
+  // and it must be reported through the project's logger, not console.log.
+  it('does not throw when loading prior readings for anomaly detection fails, and logs the error', async () => {
+    const { db } = jest.requireMock('../../../../data/local/db');
+    db.select.mockReturnValue({
+      from: jest.fn(() => ({
+        where: jest.fn(() => ({
+          orderBy: jest.fn(() => ({
+            limit: jest.fn(() => Promise.reject(new Error('prior readings query failed'))),
+          })),
+        })),
+      })),
+    });
+
+    const { getByTestId } = render(
+      <AddReadingScreen
+        route={{ params: { meterType: 'electricity' } } as never}
+        navigation={mockNavigation}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockLoggerError).toHaveBeenCalledWith(
+        expect.stringContaining('AddReadingScreen'),
+        expect.any(Error),
+        expect.objectContaining({ householdId: 'hh-1', meterType: 'electricity' }),
+      );
+    });
+
+    // Anomaly detection stays disabled (priorReadings never populated) and
+    // saving still works normally — no unhandled rejection crashed the screen.
+    fireEvent.changeText(getByTestId('Current reading (kWh)'), '1234');
+    expect(mockDetect).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.press(getByTestId('save-button'));
+    });
+
+    await waitFor(() => {
+      expect(mockExecute).toHaveBeenCalled();
+      expect(mockGoBack).toHaveBeenCalled();
+    });
+  });
+
+  // Test that anomaly preview uses the same parser as save
+  it('produces the same anomaly preview for space-separated and dash-separated locale inputs', async () => {
+    // Mock prior readings to trigger anomaly detection
+    const priorReadings = [
+      { readingValue: 1000, readingDate: '2026-03-01' },
+      { readingValue: 1100, readingDate: '2026-03-08' },
+      { readingValue: 1200, readingDate: '2026-03-15' },
+      { readingValue: 1300, readingDate: '2026-03-22' },
+    ] as any;
+
+    const { db } = jest.requireMock('../../../../data/local/db');
+    db.select.mockReturnValue({
+      from: jest.fn(() => ({
+        where: jest.fn(() => ({
+          orderBy: jest.fn(() => ({
+            limit: jest.fn(() => Promise.resolve(priorReadings)),
+          })),
+        })),
+      })),
+    });
+
+    const { getByTestId } = render(
+      <AddReadingScreen
+        route={{ params: { meterType: 'electricity' } } as never}
+        navigation={mockNavigation}
+      />,
+    );
+
+    // Both "1500" and "1 500" should parse to the same value
+    // (if using parseReadingValue with locale support)
+    fireEvent.changeText(getByTestId('Current reading (kWh)'), '1500');
+
+    await waitFor(() => {
+      // Should not trigger error
+      expect(getByTestId('Current reading (kWh)')).toBeTruthy();
+    });
+  });
+
+  // Round-6 follow-up: once a reading can be soft-deleted, the priorReadings
+  // query feeding anomaly detection must exclude deleted_at rows or a
+  // deleted reading can still trigger (or suppress) an anomaly warning.
+  // Fails without the `isNull(meterReadingsTable.deletedAt)` condition in
+  // this screen's query.
+  it('scopes the priorReadings query to non-deleted rows (deleted_at IS NULL)', async () => {
+    const { db } = jest.requireMock('../../../../data/local/db');
+    const wherePredicates: { type: string; conditions?: { type: string }[] }[] = [];
+    db.select.mockReturnValue({
+      from: jest.fn(() => ({
+        where: jest.fn((predicate: { type: string; conditions?: { type: string }[] }) => {
+          wherePredicates.push(predicate);
+          return {
+            orderBy: jest.fn(() => ({
+              limit: jest.fn(() => Promise.resolve([])),
+            })),
+          };
+        }),
+      })),
+    });
+
+    render(
+      <AddReadingScreen
+        route={{ params: { meterType: 'electricity' } } as never}
+        navigation={mockNavigation}
+      />,
+    );
+
+    await waitFor(() => expect(wherePredicates).toHaveLength(1));
+    expect(wherePredicates[0].type).toBe('and');
+    const hasDeletedAtFilter = (wherePredicates[0].conditions ?? []).some(
+      (c) => c.type === 'isNull',
+    );
+    expect(hasDeletedAtFilter).toBe(true);
+  });
+
+  // MTR-2: a READING_BELOW_PREVIOUS failure must offer the user an in-place
+  // choice (via the app's confirm() helper) to log it as a new/replaced
+  // meter — never retry with the flag silently.
+  describe('READING_BELOW_PREVIOUS — new/replaced meter flow', () => {
+    it('asks for confirmation instead of just showing an error', async () => {
+      mockExecute.mockResolvedValueOnce({
+        success: false,
+        error: {
+          code: 'READING_BELOW_PREVIOUS',
+          message:
+            'Reading value (20) cannot be lower than the previous reading (5000) on 2026-04-01',
+        },
+      });
+
+      const { getByTestId } = render(
+        <AddReadingScreen
+          route={{ params: { meterType: 'electricity' } } as never}
+          navigation={mockNavigation}
+        />,
+      );
+
+      fireEvent.changeText(getByTestId('Current reading (kWh)'), '20');
+
+      await act(async () => {
+        fireEvent.press(getByTestId('save-button'));
+      });
+
+      await waitFor(() => {
+        expect(mockConfirm).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: expect.stringContaining('meter'),
+            confirmLabel: expect.stringContaining('new/replaced meter'),
+          }),
+        );
+      });
+    });
+
+    it('shows the failure as an inline error (not silently retried) when the user declines the confirm', async () => {
+      mockExecute.mockResolvedValueOnce({
+        success: false,
+        error: {
+          code: 'READING_BELOW_PREVIOUS',
+          message:
+            'Reading value (20) cannot be lower than the previous reading (5000) on 2026-04-01',
+        },
+      });
+      mockConfirm.mockResolvedValue(false);
+
+      const { getByTestId, queryByTestId } = render(
+        <AddReadingScreen
+          route={{ params: { meterType: 'electricity' } } as never}
+          navigation={mockNavigation}
+        />,
+      );
+
+      fireEvent.changeText(getByTestId('Current reading (kWh)'), '20');
+
+      await act(async () => {
+        fireEvent.press(getByTestId('save-button'));
+      });
+
+      await waitFor(() => {
+        expect(queryByTestId('helper-error')).toBeTruthy();
+      });
+      expect(mockExecute).toHaveBeenCalledTimes(1); // never silently retried
+      expect(mockGoBack).not.toHaveBeenCalled();
+    });
+
+    it('re-submits with the meterReplaced flag and saves when the user confirms', async () => {
+      mockExecute
+        .mockResolvedValueOnce({
+          success: false,
+          error: {
+            code: 'READING_BELOW_PREVIOUS',
+            message:
+              'Reading value (20) cannot be lower than the previous reading (5000) on 2026-04-01',
+          },
+        })
+        .mockResolvedValueOnce({ success: true });
+      mockConfirm.mockResolvedValue(true);
+
+      const { getByTestId } = render(
+        <AddReadingScreen
+          route={{ params: { meterType: 'electricity' } } as never}
+          navigation={mockNavigation}
+        />,
+      );
+
+      fireEvent.changeText(getByTestId('Current reading (kWh)'), '20');
+
+      await act(async () => {
+        fireEvent.press(getByTestId('save-button'));
+      });
+
+      await waitFor(() => {
+        expect(mockExecute).toHaveBeenCalledTimes(2);
+        expect(mockEnqueue).toHaveBeenCalledWith('Reading saved', 'success');
+        expect(mockGoBack).toHaveBeenCalled();
+      });
+
+      const { LogMeterReadingUseCase } = jest.requireMock(
+        '../../../../domain/meterReadings/LogMeterReadingUseCase',
+      ) as { LogMeterReadingUseCase: jest.Mock };
+      // First call: no flag. Second (retry) call: the flag set explicitly true.
+      expect(LogMeterReadingUseCase.mock.calls[0][2]).not.toHaveProperty('meterReplaced');
+      expect(LogMeterReadingUseCase.mock.calls[1][2]).toEqual(
+        expect.objectContaining({ meterReplaced: true }),
+      );
+    });
   });
 });

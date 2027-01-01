@@ -11,7 +11,7 @@
 
 begin;
 create extension if not exists pgtap with schema extensions;
-select plan(28);
+select plan(55);
 
 -- ---------------------------------------------------------------------------
 -- Seed (as postgres, RLS bypassed)
@@ -303,7 +303,11 @@ select is(
   null, 'P10: non-member gets null row state');
 
 -- ===========================================================================
--- Probe 11: insert whose row already exists with same id -> applied no-op
+-- Probe 11: insert whose row already exists with same id but DIFFERENT values.
+-- Until 0016 this answered `applied` while silently keeping the old row (spec
+-- 6.6), which let two devices hold different values forever. It is now
+-- rejected `row_exists` so the losing client overwrites itself from the server
+-- (an IDENTICAL duplicate is still `applied` -- see Probe 21).
 -- ===========================================================================
 select is(
   public.sync_push(jsonb_build_array(jsonb_build_object(
@@ -317,8 +321,8 @@ select is(
       'name', 'Should Not Overwrite', 'period_start', '2026-01-01',
       'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
     'device_id', 'dev-a'
-  ))) -> 0 ->> 'status',
-  'applied', 'P11: insert onto existing id returns applied (no-op)');
+  ))) -> 0 ->> 'code',
+  'row_exists', 'P11: a differing insert onto an existing id is rejected row_exists');
 
 select is(
   (select name from public.envelopes where id = 'env-a1'),
@@ -398,6 +402,446 @@ select is(
   (select is_paid_off from public.debts where id = 'debt-13'),
   true,
   'P13: trigger flips is_paid_off=true purely from the increment, with no client-sent update op');
+
+-- ===========================================================================
+-- Probe 14 (0007 SYNC-4): update targeting a row id that NEVER existed is
+-- rejected row_missing -- distinct from Probe 5's wrong_household (a row
+-- that exists, but in a different household). The client treats
+-- wrong_household as a hard conflict and row_missing as transient.
+-- ===========================================================================
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000015',
+    'household_id', 'hh-a',
+    'table', 'envelopes',
+    'row_id', 'env-never-existed',
+    'op_type', 'update',
+    'payload', jsonb_build_object('name', 'Ghost'),
+    'device_id', 'dev-a'
+  ))) -> 0 ->> 'code',
+  'row_missing', 'P14: update targeting a nonexistent row id is rejected row_missing');
+
+-- ===========================================================================
+-- Probe 15 (0009 DB-2): a slip_queue INSERT pins created_by to the
+-- authenticated caller regardless of what the payload claims -- the op still
+-- applies (no forbidden_column rejection), but the persisted row's
+-- created_by is the caller (user A), never the impersonated id.
+-- ===========================================================================
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000016',
+    'household_id', 'hh-a',
+    'table', 'slip_queue',
+    'row_id', 'slip-pin',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'created_by', '00000000-0000-0000-0000-000000000099',
+      'image_uris', '[]', 'status', 'processing',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-a'
+  ))) -> 0 ->> 'status',
+  'applied', 'P15: slip_queue insert with a spoofed created_by still applies');
+
+select is(
+  (select created_by from public.slip_queue where id = 'slip-pin'),
+  '00000000-0000-0000-0000-00000000000a',
+  'P15: the persisted created_by is the authenticated caller, not the spoofed id');
+
+-- ===========================================================================
+-- Probe 16 (0009 DB-2): a slip_queue UPDATE that bundles a legitimate field
+-- (merchant) with openai_cost_cents still applies (no forbidden_column
+-- rejection), but openai_cost_cents is silently dropped -- the client value
+-- never takes effect.
+-- ===========================================================================
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000017',
+    'household_id', 'hh-a',
+    'table', 'slip_queue',
+    'row_id', 'slip-pin',
+    'op_type', 'update',
+    'payload', jsonb_build_object('merchant', 'Checkers', 'openai_cost_cents', 999999),
+    'device_id', 'dev-a'
+  ))) -> 0 ->> 'status',
+  'applied', 'P16: slip_queue update bundling openai_cost_cents with a legitimate field still applies');
+
+select is(
+  (select merchant from public.slip_queue where id = 'slip-pin'),
+  'Checkers', 'P16: the legitimate merchant field in the same update was applied');
+
+select is(
+  (select openai_cost_cents from public.slip_queue where id = 'slip-pin'),
+  0, 'P16: openai_cost_cents was NOT applied from the client payload (stayed at its default)');
+
+-- ===========================================================================
+-- Probe 17 (0008): an envelope_contributions insert op by a HOUSEHOLD MEMBER
+-- is applied and visible via sync_pull -- proves the table allowlist
+-- addition made in 0008 (and carried forward, unreverted, through 0009)
+-- actually works end to end. There is no FK on envelope_id, so a bare
+-- string id is enough to exercise the write path.
+-- ===========================================================================
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000018',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-1',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 25000, 'period_start', '2026-01-01',
+      'source', 'manual', 'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-a'
+  ))) -> 0 ->> 'status',
+  'applied', 'P17: envelope_contributions insert by a member is applied');
+
+select is(
+  (select count(*)::int from public.envelope_contributions where id = 'contrib-1'),
+  1, 'P17: the envelope_contributions row was persisted');
+
+select ok(
+  exists (
+    select 1 from public.sync_pull('hh-a', 0, 1000)
+    where table_name = 'envelope_contributions' and row_id = 'contrib-1'
+  ),
+  'P17: the envelope_contributions insert op is visible via sync_pull');
+
+-- ===========================================================================
+-- Probe 18 (0008): an envelope_contributions insert op by a NON-MEMBER of
+-- the target household is rejected not_member (the ordinary household-level
+-- sync_push gate, unaffected by the table allowlist addition).
+-- ===========================================================================
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000019',
+    'household_id', 'hh-b',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-hijack',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-b', 'amount_cents', 100, 'period_start', '2026-01-01',
+      'source', 'manual', 'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-a'
+  ))) -> 0 ->> 'code',
+  'not_member', 'P18: envelope_contributions insert by a non-member is rejected not_member');
+
+select is(
+  (select count(*)::int from public.envelope_contributions where id = 'contrib-hijack'),
+  0, 'P18: no envelope_contributions row was created for the rejected op');
+
+-- ===========================================================================
+-- ===========================================================================
+-- Probe 19 (0010 DB-6(b)): an apply_server_op slip_queue update (the
+-- privileged path extract-slip now uses instead of writing slip_queue
+-- directly) is visible via sync_pull to an ordinary household member, and
+-- its openai_cost_cents value is PRESERVED (not stripped) -- because
+-- apply_server_op carries no authenticated JWT `sub`, so private
+-- .apply_one_op's slip_queue column-stripping (gated on v_actor_uid IS NOT
+-- NULL, added in this same migration) does not apply to it. This is the
+-- exact case Probe 16 above (a CLIENT push via sync_push) contrasts with --
+-- there, the very same column WAS stripped.
+--
+-- Simulate the service-role, no-JWT-sub calling context precisely: `reset
+-- role` (postgres bypasses apply_server_op's service_role-only EXECUTE
+-- grant, mirroring how this file already stays as postgres+claims-GUC
+-- elsewhere) and clear request.jwt.claims to '{}' (the same no-sub
+-- simulation rls_cross_household.test.sql already uses), so auth.uid() is
+-- genuinely NULL for this call, not merely unauthorized-by-grant.
+-- ===========================================================================
+reset role;
+set local request.jwt.claims to '{}';
+
+select public.apply_server_op(jsonb_build_object(
+  'v', '1',
+  'op_id', 'a0000000-0000-0000-0000-00000000001a',
+  'household_id', 'hh-a',
+  'table', 'slip_queue',
+  'row_id', 'slip-pin',
+  'op_type', 'update',
+  'payload', jsonb_build_object('status', 'completed', 'openai_cost_cents', 4242),
+  'device_id', 'server:test'
+));
+
+select is(
+  (select openai_cost_cents from public.slip_queue where id = 'slip-pin'),
+  4242, 'P19: apply_server_op''s openai_cost_cents write is NOT stripped (server path)');
+
+set local role authenticated;
+set local request.jwt.claims to '{"sub":"00000000-0000-0000-0000-00000000000a","role":"authenticated"}';
+
+select ok(
+  exists (
+    select 1 from public.sync_pull('hh-a', 0, 1000)
+    where table_name = 'slip_queue'
+      and row_id = 'slip-pin'
+      and op_id = 'a0000000-0000-0000-0000-00000000001a'
+      and (payload ->> 'openai_cost_cents')::int = 4242
+  ),
+  'P19: the apply_server_op slip_queue update is visible via sync_pull to a member, with openai_cost_cents intact');
+
+-- Note on the "member cannot self-promote to owner" regression guard the
+-- coordinator asked for: that probe already exists in
+-- household_bootstrap.test.sql (P21-23, the delete-own/insert-own-as-owner
+-- escalation added for 0007 DB-1). pgTAP test files run only after ALL
+-- migrations (0001-0009) have been applied to the database, so that
+-- existing probe already exercises the FINAL, fully-reconciled
+-- apply_one_op (0009's body, which carries 0007's DB-1/DB-9 guards forward
+-- through 0008's envelope_contributions addition) -- no separate probe is
+-- needed here to "guard the revert bug" once 0008 was fixed to derive from
+-- 0007 instead of 0005.
+-- ===========================================================================
+
+-- ===========================================================================
+-- Probe 20: the savings ledger's NEW `source` values replicate unchanged.
+--
+-- `envelope_contributions.source` is plain `text NOT NULL` (0008) with no
+-- CHECK constraint, no enum and no allowlist, and private.apply_one_op
+-- validates payload KEYS (from pg_attribute) but never payload VALUES. So
+-- the three values the savings work added --
+--   * 'initial'           -- a fund created mid-period funds its creation
+--                            period in the same unit of work, under the SAME
+--                            deterministic id a later rollover into that
+--                            period would use (REG-7);
+--   * 'monthly_confirmed' -- a ZERO-amount MARKER recording that the user has
+--                            told us a LEGACY envelope's real monthly
+--                            contribution (REG-4);
+--   * 'adjustment'        -- a manual correction, which may be NEGATIVE;
+-- -- need NO migration and NO function change. This probe pins that: if
+-- anyone ever adds a CHECK or an allowlist to `source`, these three go red
+-- rather than silently dead-lettering real savings rows on every client.
+--
+-- Deliberately NO new COLUMN is exercised here, because there is none: the
+-- contribution row's column set is frozen at what 0008/0016 shipped. The
+-- SHIPPED 1.1.130 puller builds its INSERT straight from a pulled payload's
+-- keys (SyncEngine.applyOne) without intersecting them against the local
+-- table's real columns, so one unknown key would throw, roll the batch back
+-- and pull-block that household until the device was updated.
+-- ===========================================================================
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-00000000001b',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-initial',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 50000, 'period_start', '2026-01-01',
+      'source', 'initial',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-a',
+    'client_created_at', '2026-01-01T00:00:00Z'
+  ))) -> 0 ->> 'status',
+  'applied', 'P20: an ''initial'' contribution applies');
+
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-00000000001c',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-marker',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 0, 'period_start', '2026-01-01',
+      'source', 'monthly_confirmed',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-a',
+    'client_created_at', '2026-01-01T00:00:00Z'
+  ))) -> 0 ->> 'status',
+  'applied', 'P20: a zero-amount ''monthly_confirmed'' marker applies');
+
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-00000000001d',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-adjust',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', -25000, 'period_start', '2026-01-01',
+      'source', 'adjustment',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-a',
+    'client_created_at', '2026-01-01T00:00:00Z'
+  ))) -> 0 ->> 'status',
+  'applied', 'P20: a NEGATIVE ''adjustment'' applies');
+
+select ok(
+  exists (
+    select 1 from public.sync_pull('hh-a', 0, 1000)
+    where table_name = 'envelope_contributions'
+      and row_id = 'contrib-initial'
+      and payload ->> 'source' = 'initial'
+  ),
+  'P20: the ''initial'' contribution is visible via sync_pull with its source intact');
+
+select ok(
+  exists (
+    select 1 from public.sync_pull('hh-a', 0, 1000)
+    where table_name = 'envelope_contributions'
+      and row_id = 'contrib-marker'
+      and payload ->> 'source' = 'monthly_confirmed'
+      and (payload ->> 'amount_cents')::bigint = 0
+  ),
+  'P20: the ''monthly_confirmed'' marker is visible via sync_pull, carrying no money');
+
+select ok(
+  exists (
+    select 1 from public.sync_pull('hh-a', 0, 1000)
+    where table_name = 'envelope_contributions'
+      and row_id = 'contrib-adjust'
+      and payload ->> 'source' = 'adjustment'
+      and (payload ->> 'amount_cents')::bigint = -25000
+  ),
+  'P20: the NEGATIVE adjustment is visible via sync_pull with its sign intact');
+
+-- ===========================================================================
+-- Probe 21 (SEC2-5): a SECOND insert of an id that already exists is
+-- REJECTED `row_exists`, not falsely reported `applied`.
+--
+-- This is the deterministic-id divergence: `envelope_contributions` rows
+-- written at rollover carry a uuidv5 id derived from stable inputs
+-- (src/domain/budgets/PersistentContributions.ts), so two devices rolling
+-- the same period over produce the SAME id -- but not necessarily the same
+-- `amount_cents`. Until 0016 the loser's insert hit
+-- `ON CONFLICT (id) DO NOTHING` and still answered `applied`, so it marked
+-- its op pushed and kept its own figure forever (and the winner's insert,
+-- once pulled, is an `INSERT OR IGNORE` no-op on the client too).
+--
+-- Note the DIFFERENT op_id: a resend of the SAME op_id never reaches the
+-- insert at all -- the oplog append at the top of apply_one_op's savepoint
+-- short-circuits it to `applied`/`duplicate` (probe 2, and re-pinned at the
+-- end of this probe). `row_exists` is therefore reachable ONLY for a
+-- genuinely different op targeting an id that is already taken.
+--
+-- And a suppressed insert is only rejected when the row is genuinely
+-- DIFFERENT. Two phones rolling the same period over normally write the same
+-- deterministic rows with the SAME numbers, and a client already in the field
+-- (1.1.130/1.1.134) does not know `row_exists`: it would retry it to the cap,
+-- stalling that household's push queue meanwhile, then dead-letter it and tell
+-- the user the write "couldn't be saved to the cloud". So the benign duplicate
+-- keeps its old `applied` answer -- including when only `created_at` /
+-- `updated_at` differ, which two devices ALWAYS do.
+-- ===========================================================================
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000023',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-initial',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 50000, 'period_start', '2026-01-01',
+      'source', 'initial',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-b',
+    'client_created_at', '2026-01-01T00:00:00Z'
+  ))) -> 0 ->> 'status',
+  'applied', 'P21: an IDENTICAL re-insert under a different op_id is still applied');
+
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000024',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-initial',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 50000, 'period_start', '2026-01-01',
+      'source', 'initial',
+      'created_at', '2026-02-02T09:15:00Z', 'updated_at', '2026-02-02T09:15:00Z'),
+    'device_id', 'dev-b',
+    'client_created_at', '2026-02-02T09:15:00Z'
+  ))) -> 0 ->> 'status',
+  'applied', 'P21: differing ONLY in created_at/updated_at is still applied');
+
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000021',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-initial',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 12345, 'period_start', '2026-01-01',
+      'source', 'rollover',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-b',
+    'client_created_at', '2026-01-01T00:00:00Z'
+  ))) -> 0 ->> 'status',
+  'rejected', 'P21: a second insert of an existing id is rejected, not applied');
+
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-000000000022',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-initial',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 12345, 'period_start', '2026-01-01',
+      'source', 'rollover',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-b',
+    'client_created_at', '2026-01-01T00:00:00Z'
+  ))) -> 0 ->> 'code',
+  'row_exists', 'P21: the rejection code is row_exists');
+
+select is(
+  (select amount_cents::int from public.envelope_contributions where id = 'contrib-initial'),
+  50000, 'P21: the SERVER row is untouched by the losing insert');
+
+select is(
+  (select count(*)::int from public.oplog
+   where op_id in ('a0000000-0000-0000-0000-000000000021',
+                   'a0000000-0000-0000-0000-000000000022')),
+  0, 'P21: a rejected insert appends NO oplog row (never reaches the pull stream)');
+
+-- Idempotent re-delivery is unaffected: the ORIGINAL op_id resent still gets
+-- the duplicate-ack, because it never reaches the insert path.
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-00000000001b',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-initial',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 50000, 'period_start', '2026-01-01',
+      'source', 'initial',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-a',
+    'client_created_at', '2026-01-01T00:00:00Z'
+  ))) -> 0 ->> 'status',
+  'applied', 'P21: resending the ORIGINAL op_id is still acknowledged applied');
+
+select is(
+  public.sync_push(jsonb_build_array(jsonb_build_object(
+    'v', 1,
+    'op_id', 'a0000000-0000-0000-0000-00000000001b',
+    'household_id', 'hh-a',
+    'table', 'envelope_contributions',
+    'row_id', 'contrib-initial',
+    'op_type', 'insert',
+    'payload', jsonb_build_object(
+      'envelope_id', 'env-a1', 'amount_cents', 50000, 'period_start', '2026-01-01',
+      'source', 'initial',
+      'created_at', '2026-01-01T00:00:00Z', 'updated_at', '2026-01-01T00:00:00Z'),
+    'device_id', 'dev-a',
+    'client_created_at', '2026-01-01T00:00:00Z'
+  ))) -> 0 ->> 'code',
+  'duplicate', 'P21: ... and still as a DUPLICATE, never as row_exists');
 
 select * from finish();
 rollback;

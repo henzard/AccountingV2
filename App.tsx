@@ -23,6 +23,7 @@ import { supabase } from './src/data/remote/supabaseClient';
 import { useAppStore } from './src/presentation/stores/appStore';
 import { db } from './src/data/local/db';
 import { EnsureHouseholdUseCase } from './src/domain/households/EnsureHouseholdUseCase';
+import { resumePendingHouseholdPurge } from './src/domain/households/pendingHouseholdPurge';
 import { RestoreService } from './src/data/sync/RestoreService';
 import type { RestoredHousehold } from './src/data/sync/RestoreService';
 import { SeedBabyStepsUseCase } from './src/domain/babySteps/SeedBabyStepsUseCase';
@@ -40,19 +41,25 @@ import {
   syncStoreStatusSink,
 } from './src/presentation/stores/syncStore';
 import { useSyncEngineStore } from './src/presentation/stores/syncEngineStore';
+import { withSyncHealthReporting } from './src/infrastructure/monitoring/syncHealthReporter';
 import { networkObserver } from './src/infrastructure/network/NetworkObserver';
 import { createSyncEngine, type SyncEngine } from './src/data/sync/SyncEngine';
 import { SyncScheduler } from './src/data/sync/SyncScheduler';
+import { registerSyncRuntime } from './src/data/sync/syncRuntime';
 import { getDeviceId } from './src/infrastructure/device/deviceId';
+import { setSyncWriteDefaults } from './src/domain/shared/syncWrite';
 import { DrizzleSlipQueueRepository } from './src/data/repositories/DrizzleSlipQueueRepository';
 import { SlipImageLocalStore } from './src/infrastructure/slipScanning/SlipImageLocalStore';
 import { CleanupExpiredSlipsUseCase } from './src/domain/slipScanning/CleanupExpiredSlipsUseCase';
 import { BootRecoveryGate } from './src/presentation/boot/BootRecoveryGate';
+import { usePendingJoinStore } from './src/presentation/boot/pendingJoinStore';
 import { BootErrorBoundary } from './src/presentation/boot/BootErrorBoundary';
 import {
   registerFcmToken,
   subscribeToTokenRefresh,
 } from './src/infrastructure/notifications/FcmTokenRegistrar';
+import { subscribeToForegroundMessages } from './src/infrastructure/notifications/ForegroundMessageHandler';
+import { subscribeToHouseholdEvictions } from './src/presentation/boot/householdEvictionHandler';
 import {
   hydrateThemeFromLocal,
   hydrateThemeFromRemote,
@@ -60,6 +67,8 @@ import {
 } from './src/presentation/stores/themeStore';
 import { parseRecoveryDeepLink } from './src/infrastructure/auth/parseRecoveryDeepLink';
 import { addUrlListener, getInitialURL } from './src/infrastructure/device/appLinking';
+import { useHouseholdSettingsSync } from './src/presentation/hooks/useHouseholdSettingsSync';
+import { useBackfillPeriodScores } from './src/presentation/hooks/useBackfillPeriodScores';
 
 // Install global crash handler as early as possible (after imports — module
 // evaluation order still puts this before any App code runs).
@@ -145,6 +154,22 @@ let syncEngineSingleton: SyncEngine | null = null;
 let syncSchedulerSingleton: SyncScheduler | null = null;
 let syncRuntimeInitPromise: Promise<{ engine: SyncEngine; scheduler: SyncScheduler }> | null = null;
 
+// ─── Write attribution (SYNC-1) ───────────────────────────────────────────────
+//
+// Every synced write stamps the oplog op with this device's id, and the
+// puller skips THIS device's own `increment` ops because they are already
+// folded into local state. Before this wiring, writes were attributed to the
+// `unassigned-device` placeholder while the engine ran with the real id, so
+// the two never matched: after a push, the very next pull re-applied the
+// device's own increments and a debt payment was counted twice locally.
+//
+// It therefore must be installed BEFORE any use case can write, which means
+// on the local boot gate — `resolveSyncedRepoCtx` refuses to write without it
+// in a production build rather than silently falling back again.
+async function installWriteAttribution(): Promise<void> {
+  setSyncWriteDefaults({ deviceId: await getDeviceId() });
+}
+
 function ensureSyncRuntime(): Promise<{ engine: SyncEngine; scheduler: SyncScheduler }> {
   if (syncEngineSingleton && syncSchedulerSingleton) {
     return Promise.resolve({ engine: syncEngineSingleton, scheduler: syncSchedulerSingleton });
@@ -157,7 +182,16 @@ function ensureSyncRuntime(): Promise<{ engine: SyncEngine; scheduler: SyncSched
         engine,
         supabase,
         networkObserver,
-        statusSink: syncStoreStatusSink,
+        // Round 8 P5: background sync-health reporting to Crashlytics — see
+        // syncHealthReporter.ts. Wraps `setPullBlocked`, which fires after
+        // EVERY completed round (success, transport failure, or a blocked
+        // pull — see that module's doc comment for why this hook, not
+        // `onSyncSuccess`, is required to see the blocked case).
+        statusSink: withSyncHealthReporting(syncStoreStatusSink, {
+          engine,
+          getHouseholdId: () => useAppStore.getState().householdId,
+          isOnline: () => useSyncStore.getState().isOnline,
+        }),
         // Duplicate-EMF reconcile backstop (Task 6) — see the module-doc note
         // above. Best-effort: runs after every sync round that didn't throw,
         // not gated on a perfectly clean {failed: 0} batch like the old
@@ -201,6 +235,11 @@ function ensureSyncRuntime(): Promise<{ engine: SyncEngine; scheduler: SyncSched
 /** LOCAL ONLY — reads/writes local SQLite exclusively (EnsureHouseholdUseCase
  * never touches the network). Safe to await on the boot gate. */
 async function initSessionLocal(userId: string): Promise<void> {
+  // A leave interrupted after its op was pushed but before the local purge
+  // committed finishes HERE — before household resolution picks where this
+  // user lands. Local-only, never throws, never waits on the network.
+  await resumePendingHouseholdPurge({ db, userId, slipImages: slipLocalStore });
+
   const uc = new EnsureHouseholdUseCase(db, userId);
   const result = await uc.execute();
   const store = useAppStore.getState();
@@ -208,6 +247,16 @@ async function initSessionLocal(userId: string): Promise<void> {
     store.setHouseholdId(result.data.id);
     store.setPaydayDay(result.data.paydayDay);
     store.setAvailableHouseholds([result.data]);
+  } else if (result.error.code === 'household_not_downloaded') {
+    // F1 (round 6): the user IS an active member (local household_members
+    // row) but the `households` row was never downloaded — a join that
+    // completed server-side and then lost connectivity. RootNavigator shows
+    // FinishJoinScreen for this, NOT the create/join choice screen, where
+    // "Create Household" would mint a second household for them. Set here,
+    // on the awaited LOCAL phase, so it is already true at first paint.
+    usePendingJoinStore
+      .getState()
+      .setPendingJoinHouseholdId((result.error.context?.householdId as string) ?? null);
   }
   // else: nothing resolved locally (new user, or a reinstall whose
   // memberships only exist server-side) — householdId stays null;
@@ -311,12 +360,26 @@ function resetInitSessionGuard(): void {
 }
 
 function resetAllStoresOnSignOut(): void {
+  // Stop the sync triggers for the signed-out session (SYNC-11). Without
+  // this, the scheduler stays wired to the previous user's household: a
+  // reconnect/foreground/realtime nudge keeps calling `engine.sync()` for it
+  // after sign-out, and a sign-in as a DIFFERENT user finds `isStarted`
+  // already true so the household re-point is a no-op.
+  syncSchedulerSingleton?.stop();
+  // A stopped scheduler must not be reachable from a screen either — an
+  // await-able trigger after sign-out would sync the previous user's
+  // household. Re-registered by `ensureSyncRuntime` on the next sign-in.
+  registerSyncRuntime(null);
+  // Writes are refused until the next sign-in re-attributes them.
+  setSyncWriteDefaults({ actorUserId: null });
   // Stop listening for FCM token rotation for the just-ended session —
   // otherwise a rotated token after sign-out would still be upserted under
   // the signed-out user's id.
   tokenRefreshUnsubscribe?.();
   tokenRefreshUnsubscribe = null;
   useAppStore.getState().reset();
+  // F1 (round 6): a half-completed join belongs to the session that ended.
+  usePendingJoinStore.getState().setPendingJoinHouseholdId(null);
   useSyncStore.getState().reset();
   resetThemeStore();
   useToastStore.getState().clear();
@@ -346,6 +409,19 @@ export default function App(): React.JSX.Element | null {
   // blocks on network" fix). Renamed from the old `sessionRestored` to make
   // that contract explicit at the call site below.
   const [localBootReady, setLocalBootReady] = useState(false);
+
+  // REG-5: keep appStore's payday day (the period key every screen derives)
+  // in step with the local `households` row after every sync round and on
+  // household switch — a partner changing the payday used to leave this
+  // device querying a period key nothing is stored under.
+  useHouseholdSettingsSync(localBootReady ? householdId : null);
+
+  // P1: score history only ever gets written by the in-app rollover, so a
+  // household whose periods arrived by sync or restore has none. This fills
+  // them in at app start and after every landed sync round. It is a plain
+  // effect (never awaited, never gates `bootDecided`), so it cannot delay
+  // first paint, and it swallows its own failures.
+  useBackfillPeriodScores();
 
   // Init celebrationStore checker — reads celebrated_at from local DB.
   // Re-bound after every auth/household change so the checker always uses the
@@ -388,6 +464,16 @@ export default function App(): React.JSX.Element | null {
     const unsubscribeNetwork = subscribeNetworkChanges();
     networkObserver.start();
 
+    // VAL-6/DB-7: show a household-activity push as an in-app toast and
+    // pull the change in immediately while the app is open. App-lifetime,
+    // not per-session — a push can arrive right after boot even before a
+    // user-specific session is resolved.
+    const unsubscribeForegroundMessages = subscribeToForegroundMessages();
+
+    // A member removed from another device: the sync layer confirms it and
+    // makes the household unreachable; this moves the UI off it.
+    const unsubscribeHouseholdEvictions = subscribeToHouseholdEvictions();
+
     // Cleanup expired slip images (fire-and-forget — non-fatal).
     void cleanupSlips.execute().catch(() => {});
 
@@ -405,6 +491,8 @@ export default function App(): React.JSX.Element | null {
     return () => {
       unsubscribeNetwork();
       networkObserver.stop();
+      unsubscribeForegroundMessages();
+      unsubscribeHouseholdEvictions();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bindCelebrationStore]);
@@ -437,6 +525,16 @@ export default function App(): React.JSX.Element | null {
       }
       if (cancelled) return;
       setSession(session);
+      setSyncWriteDefaults({ actorUserId: session?.user?.id ?? null });
+
+      // Awaited on the LOCAL boot gate, before anything can write: a synced
+      // write with no device id is refused outright (see
+      // `installWriteAttribution`). AsyncStorage-only, never network.
+      try {
+        await installWriteAttribution();
+      } catch (err) {
+        captureBoot('installWriteAttribution (cold start)', err);
+      }
 
       if (session?.user?.id) {
         void hydrateThemeFromRemote(session.user.id);
@@ -477,6 +575,7 @@ export default function App(): React.JSX.Element | null {
     // the household restore + a would-be sync push on every silent refresh).
     const { data: listener } = supabase.auth.onAuthStateChange(async (event, session) => {
       setSession(session ?? null);
+      setSyncWriteDefaults({ actorUserId: session?.user?.id ?? null });
 
       if (event === 'SIGNED_OUT' || !session) {
         resetAllStoresOnSignOut();
@@ -627,7 +726,27 @@ export default function App(): React.JSX.Element | null {
       const { scheduler } = await ensureSyncRuntime();
       if (cancelled) return;
       if (scheduler.isStarted) scheduler.stop();
+      // `scheduler.start()` calls `refreshDiagnostics` synchronously before
+      // any trigger fires (see SyncScheduler.start's own comment), which
+      // drives the wrapped `statusSink.setPullBlocked` set up in
+      // `ensureSyncRuntime` above — so this ALSO satisfies "one sync-health
+      // evaluation shortly after app start" with no extra timer needed here.
       scheduler.start(householdId);
+      // REG-3: publish the await-able sync trigger HERE, with the scheduler
+      // lifecycle, not inside `ensureSyncRuntime`. That promise is a one-time
+      // singleton builder, but `resetAllStoresOnSignOut` clears the
+      // registration on EVERY sign-out — so after sign-out → sign-in in the
+      // same process `ensureSyncRuntime` short-circuited on the cached
+      // singletons and nothing ever re-registered. `requestSyncNow` then
+      // rejected forever: slip scanning failed as "offline", leave/remove
+      // never pushed, a foreground push never synced. Re-registering on every
+      // start is idempotent (the registry holds one value).
+      registerSyncRuntime({
+        requestSyncNow: async (targetHouseholdId) => {
+          await scheduler.syncNow(targetHouseholdId);
+        },
+        stop: () => scheduler.stopAndDrain(),
+      });
       scheduler.requestSync(householdId, { immediate: true });
     })().catch((err) => {
       captureBoot('SyncScheduler start (post-mount)', err);

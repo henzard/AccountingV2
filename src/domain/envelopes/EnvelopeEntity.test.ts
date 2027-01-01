@@ -48,6 +48,30 @@ describe('EnvelopeEntity pure functions', () => {
     it('returns 100 when allocated is zero', () => {
       expect(getPercentRemaining(makeEnvelope(0, 0))).toBe(100);
     });
+    // Returning 100 here regardless of spend drew a full "all good" fill bar
+    // beside the red negative amount getRemainingCents reports.
+    it('returns 0 when nothing is allocated but money was spent', () => {
+      expect(getPercentRemaining(makeEnvelope(0, 45000))).toBe(0);
+    });
+    it('stays consistent with the other helpers at zero allocation', () => {
+      const overspent = makeEnvelope(0, 45000);
+      expect(isOverBudget(overspent)).toBe(true);
+      expect(getRemainingCents(overspent)).toBe(-45000);
+      expect(getPercentRemaining(overspent)).toBe(0);
+    });
+    // REFUNDS: a negative `spentCents` (refunds exceeding purchases on a
+    // derived signed SUM) must not read as more than a full envelope.
+    it('returns 100 (not more) when the envelope is net-refunded', () => {
+      expect(getPercentRemaining(makeEnvelope(100000, -30000))).toBe(100);
+    });
+    it('stays consistent with the other helpers when net-refunded', () => {
+      const refunded = makeEnvelope(100000, -30000);
+      expect(isOverBudget(refunded)).toBe(false);
+      // The card still shows the true, larger-than-allocated cash figure —
+      // only the PERCENTAGE (and therefore the fill bar) is clamped.
+      expect(getRemainingCents(refunded)).toBe(130000);
+      expect(getPercentRemaining(refunded)).toBe(100);
+    });
   });
 
   describe('isOverBudget', () => {

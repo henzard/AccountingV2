@@ -55,9 +55,26 @@ jest.mock('../../infrastructure/logging/Logger', () => ({
   logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
 }));
 
+// -- AsyncStorage -- backs the device-local 24h membership-check schedule
+// (membershipCheckSchedule.ts). An in-memory store, so the "due"/"not due"
+// decision is made by the REAL helper rather than a stub. --
+const mockStorage = new Map<string, string>();
+
+jest.mock('@react-native-async-storage/async-storage', () => ({
+  getItem: jest.fn(async (key: string) => mockStorage.get(key) ?? null),
+  setItem: jest.fn(async (key: string, value: string) => {
+    mockStorage.set(key, value);
+  }),
+  removeItem: jest.fn(async (key: string) => {
+    mockStorage.delete(key);
+  }),
+}));
+
 import { SyncScheduler, type SyncRunner, type ReconnectSource } from './SyncScheduler';
+import type { SyncSummary } from './SyncEngine';
 import { onOplogWrite } from '../uow/UnitOfWork';
 import { logger } from '../../infrastructure/logging/Logger';
+import { MEMBERSHIP_CHECK_INTERVAL_MS } from './membershipCheckSchedule';
 
 const HH = 'hh-1';
 
@@ -89,21 +106,31 @@ function makeSupabase(channel: FakeChannel): {
   };
 }
 
+/** A round that reached the server and applied cleanly (SYNC-10). */
+const OK_SUMMARY: SyncSummary = { transportFailed: false, pullBlocked: false, skipped: false };
+
 function makeEngine(overrides: Partial<SyncRunner> = {}): jest.Mocked<SyncRunner> {
   return {
-    sync: jest.fn().mockResolvedValue(undefined),
+    sync: jest.fn().mockResolvedValue(OK_SUMMARY),
     getPullHealth: jest.fn().mockReturnValue({ blocked: false }),
     getPendingPushCount: jest.fn().mockReturnValue(0),
     ...overrides,
   } as jest.Mocked<SyncRunner>;
 }
 
-function makeReconnectSource(): ReconnectSource & { fire: () => Promise<void> } {
+function makeReconnectSource(): ReconnectSource & {
+  fire: () => Promise<void>;
+  listenerCount: () => number;
+} {
   let cb: (() => Promise<void>) | null = null;
   return {
     onConnected: (callback) => {
       cb = callback;
+      return () => {
+        cb = null;
+      };
     },
+    listenerCount: () => (cb ? 1 : 0),
     fire: async () => {
       if (cb) await cb();
     },
@@ -122,6 +149,7 @@ describe('SyncScheduler', () => {
     mockAppStateStore.currentState = 'active';
     mockAppStateStore.listeners = [];
     capturedWriteListener = null;
+    mockStorage.clear();
   });
 
   afterEach(() => {
@@ -219,6 +247,123 @@ describe('SyncScheduler', () => {
       await flushMicrotasks();
 
       expect(engine.sync).not.toHaveBeenCalled();
+    });
+  });
+
+  // -------------------------------------------------------------------
+  // Periodic membership check: the only eviction path a READ-ONLY device
+  // ever reaches (a removed member's pulls return zero rows, never an
+  // error, so nothing else ever tells them).
+  // -------------------------------------------------------------------
+  describe('periodic membership check on foreground', () => {
+    const NOW_MS = Date.parse('2026-03-01T12:00:00.000Z');
+    const CLOCK = (): string => new Date(NOW_MS).toISOString();
+    const SCHEDULE_KEY = `@membership_checked_at:${HH}`;
+
+    function schedulerWith(verify: jest.Mock | undefined): {
+      scheduler: SyncScheduler;
+      engine: jest.Mocked<SyncRunner>;
+    } {
+      const engine = makeEngine(verify ? { verifyMembershipAndEvict: verify } : {});
+      const channel = new FakeChannel();
+      const supabase = makeSupabase(channel);
+      const scheduler = new SyncScheduler({
+        engine,
+
+        supabase: supabase as any,
+        networkObserver: makeReconnectSource(),
+        clock: CLOCK,
+      });
+      scheduler.start(HH);
+      return { scheduler, engine };
+    }
+
+    /** The check chains several awaits (storage read -> verify -> storage
+     * write); one microtask flush is not enough to drain them. */
+    async function settle(): Promise<void> {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    }
+
+    it('checks once when it is due, and records the timestamp', async () => {
+      const verify = jest.fn().mockResolvedValue({ answered: true, evicted: false });
+      schedulerWith(verify);
+
+      fireAppStateChange('active');
+      await settle();
+
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(verify).toHaveBeenCalledWith(HH);
+      expect(mockStorage.get(SCHEDULE_KEY)).toBe(String(NOW_MS));
+    });
+
+    it('does not check again inside the 24h window', async () => {
+      const verify = jest.fn().mockResolvedValue({ answered: true, evicted: false });
+      mockStorage.set(SCHEDULE_KEY, String(NOW_MS - 60 * 60 * 1000));
+      schedulerWith(verify);
+
+      fireAppStateChange('active');
+      await settle();
+
+      expect(verify).not.toHaveBeenCalled();
+    });
+
+    it('checks again once the window has elapsed', async () => {
+      const verify = jest.fn().mockResolvedValue({ answered: true, evicted: false });
+      mockStorage.set(SCHEDULE_KEY, String(NOW_MS - MEMBERSHIP_CHECK_INTERVAL_MS - 1));
+      schedulerWith(verify);
+
+      fireAppStateChange('active');
+      await settle();
+
+      expect(verify).toHaveBeenCalledTimes(1);
+    });
+
+    it('an INCONCLUSIVE answer evicts nothing and leaves the timestamp untouched', async () => {
+      // `answered: false` is what a network failure / 5xx / timeout produces:
+      // the engine never evicts on one, and the schedule must not write the
+      // household off for a day on the strength of a round trip that never
+      // reached the server.
+      const verify = jest.fn().mockResolvedValue({ answered: false, evicted: false });
+      schedulerWith(verify);
+
+      fireAppStateChange('active');
+      await settle();
+
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(mockStorage.has(SCHEDULE_KEY)).toBe(false);
+    });
+
+    it('a check that throws leaves the timestamp untouched and does not reject', async () => {
+      const verify = jest.fn().mockRejectedValue(new Error('offline'));
+      schedulerWith(verify);
+
+      fireAppStateChange('active');
+      await settle();
+
+      expect(mockStorage.has(SCHEDULE_KEY)).toBe(false);
+      expect(logger.warn).toHaveBeenCalled();
+    });
+
+    it('a NEGATIVE answer evicts through the engine routine', async () => {
+      const verify = jest.fn().mockResolvedValue({ answered: true, evicted: true });
+      schedulerWith(verify);
+
+      fireAppStateChange('active');
+      await settle();
+
+      // `verifyMembershipAndEvict` IS the existing checkMembershipAndEvict
+      // path (SyncEngine) — the eviction itself is proven there.
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(mockStorage.get(SCHEDULE_KEY)).toBe(String(NOW_MS));
+    });
+
+    it('an engine that cannot verify membership is left alone', async () => {
+      schedulerWith(undefined);
+
+      fireAppStateChange('active');
+      await settle();
+
+      expect(mockStorage.has(SCHEDULE_KEY)).toBe(false);
     });
   });
 
@@ -407,7 +552,7 @@ describe('SyncScheduler', () => {
       expect(sink.setPullBlocked).toHaveBeenCalledWith(false);
     });
 
-    it('reports setError with the failure message when sync() rejects, and still refreshes diagnostics', async () => {
+    it('reports setError with a plain-language message (never the raw text) when sync() rejects, and still refreshes diagnostics', async () => {
       const engine = makeEngine({
         sync: jest.fn().mockRejectedValue(new Error('sync_push failed: network error')),
         getPendingPushCount: jest.fn().mockReturnValue(5),
@@ -434,11 +579,48 @@ describe('SyncScheduler', () => {
       fireAppStateChange('active');
       await flushMicrotasks();
 
-      expect(sink.setError).toHaveBeenCalledWith('sync_push failed: network error');
+      // D-2: the raw `Error.message` must never reach the status sink (it
+      // feeds `syncStore.error`, which SyncHealthScreen/OfflineBanner render
+      // verbatim) — only the mapped, plain-language copy does. The raw text
+      // is still logged (see the `logger.warn` assertion elsewhere in this
+      // file for the unclassified-catch path).
+      expect(sink.setError).toHaveBeenCalledWith(
+        "Can't reach the server. Check your connection and try again.",
+      );
+      expect(sink.setError).not.toHaveBeenCalledWith(expect.stringContaining('sync_push failed'));
       expect(sink.setLastSyncedAt).not.toHaveBeenCalled();
       expect(sink.setSyncing).toHaveBeenCalledWith(false);
       expect(sink.setPendingCount).toHaveBeenCalledWith(5);
       expect(sink.setPullBlocked).toHaveBeenCalledWith(true);
+    });
+
+    it('maps an unrecognised sync() failure to one generic message, never the raw text', async () => {
+      const engine = makeEngine({
+        sync: jest.fn().mockRejectedValue(new Error('duplicate key value violates constraint')),
+      });
+      const channel = new FakeChannel();
+      const supabase = makeSupabase(channel);
+      const sink = {
+        setSyncing: jest.fn(),
+        setLastSyncedAt: jest.fn(),
+        setPendingCount: jest.fn(),
+        setError: jest.fn(),
+        setPullBlocked: jest.fn(),
+      };
+      const scheduler = new SyncScheduler({
+        engine,
+        supabase: supabase as any,
+        networkObserver: makeReconnectSource(),
+        statusSink: sink,
+      });
+      scheduler.start(HH);
+
+      fireAppStateChange('active');
+      await flushMicrotasks();
+
+      expect(sink.setError).toHaveBeenCalledWith(
+        "Something went wrong while syncing. We'll try again.",
+      );
     });
   });
 
@@ -637,6 +819,262 @@ describe('SyncScheduler', () => {
     });
   });
 
+  describe('deferred trigger + round outcome (SYNC-7 / SYNC-10)', () => {
+    it('a trigger arriving mid-round causes a SECOND sync once the round finishes', async () => {
+      let resolveSync: (() => void) | null = null;
+      const engine = makeEngine({
+        sync: jest.fn(
+          () =>
+            new Promise<SyncSummary>((resolve) => {
+              resolveSync = () => resolve(OK_SUMMARY);
+            }),
+        ),
+      });
+      const channel = new FakeChannel();
+      const supabase = makeSupabase(channel);
+      const scheduler = new SyncScheduler({
+        engine,
+        supabase: supabase as any,
+        networkObserver: makeReconnectSource(),
+        debounceMs: 400,
+      });
+      scheduler.start(HH);
+
+      scheduler.requestSync(HH, { immediate: true });
+      await flushMicrotasks();
+      expect(engine.sync).toHaveBeenCalledTimes(1);
+
+      // A write commits while the round is in flight. The running round may
+      // already have read the oplog, so dropping this would strand the write.
+      capturedWriteListener!(HH);
+      await flushMicrotasks();
+      expect(engine.sync).toHaveBeenCalledTimes(1);
+
+      resolveSync!();
+      await flushMicrotasks();
+      jest.advanceTimersByTime(400);
+      await flushMicrotasks();
+
+      expect(engine.sync).toHaveBeenCalledTimes(2);
+      expect(engine.sync).toHaveBeenLastCalledWith(HH);
+    });
+
+    it('a transport failure does NOT update lastSyncedAt and reports an error', async () => {
+      const engine = makeEngine({
+        sync: jest
+          .fn()
+          .mockResolvedValue({ transportFailed: true, pullBlocked: false, skipped: false }),
+      });
+      const channel = new FakeChannel();
+      const supabase = makeSupabase(channel);
+      const sink = {
+        setSyncing: jest.fn(),
+        setLastSyncedAt: jest.fn(),
+        setPendingCount: jest.fn(),
+        setError: jest.fn(),
+        setPullBlocked: jest.fn(),
+      };
+      const onSyncSuccess = jest.fn().mockResolvedValue(undefined);
+      const scheduler = new SyncScheduler({
+        engine,
+        supabase: supabase as any,
+        networkObserver: makeReconnectSource(),
+        statusSink: sink,
+        onSyncSuccess,
+      });
+      scheduler.start(HH);
+
+      fireAppStateChange('active');
+      await flushMicrotasks();
+
+      expect(sink.setLastSyncedAt).not.toHaveBeenCalled();
+      expect(sink.setError).toHaveBeenCalledWith(expect.stringContaining('could not reach'));
+      expect(onSyncSuccess).not.toHaveBeenCalled();
+      expect(sink.setSyncing).toHaveBeenLastCalledWith(false);
+    });
+
+    it('a pull-blocked round does NOT update lastSyncedAt either', async () => {
+      const engine = makeEngine({
+        sync: jest
+          .fn()
+          .mockResolvedValue({ transportFailed: false, pullBlocked: true, skipped: false }),
+      });
+      const channel = new FakeChannel();
+      const supabase = makeSupabase(channel);
+      const sink = {
+        setSyncing: jest.fn(),
+        setLastSyncedAt: jest.fn(),
+        setPendingCount: jest.fn(),
+        setError: jest.fn(),
+        setPullBlocked: jest.fn(),
+      };
+      const scheduler = new SyncScheduler({
+        engine,
+        supabase: supabase as any,
+        networkObserver: makeReconnectSource(),
+        statusSink: sink,
+      });
+      scheduler.start(HH);
+
+      fireAppStateChange('active');
+      await flushMicrotasks();
+
+      expect(sink.setLastSyncedAt).not.toHaveBeenCalled();
+      expect(sink.setError).toHaveBeenCalledWith(expect.stringContaining('blocked'));
+    });
+  });
+
+  describe('lifecycle (SYNC-7)', () => {
+    it('requestSync is a no-op before start() and after stop()', async () => {
+      const engine = makeEngine();
+      const channel = new FakeChannel();
+      const supabase = makeSupabase(channel);
+      const scheduler = new SyncScheduler({
+        engine,
+        supabase: supabase as any,
+        networkObserver: makeReconnectSource(),
+      });
+
+      scheduler.requestSync(HH, { immediate: true });
+      await flushMicrotasks();
+      expect(engine.sync).not.toHaveBeenCalled();
+
+      scheduler.start(HH);
+      scheduler.stop();
+      scheduler.requestSync(HH, { immediate: true });
+      await flushMicrotasks();
+      expect(engine.sync).not.toHaveBeenCalled();
+    });
+
+    it('stop() unsubscribes the reconnect callback', () => {
+      const engine = makeEngine();
+      const channel = new FakeChannel();
+      const supabase = makeSupabase(channel);
+      const reconnect = makeReconnectSource();
+      const scheduler = new SyncScheduler({
+        engine,
+        supabase: supabase as any,
+        networkObserver: reconnect,
+      });
+
+      scheduler.start(HH);
+      expect(reconnect.listenerCount()).toBe(1);
+      scheduler.stop();
+      expect(reconnect.listenerCount()).toBe(0);
+    });
+  });
+
+  describe('syncNow (await-able immediate round)', () => {
+    function makeScheduler(engine: jest.Mocked<SyncRunner>): SyncScheduler {
+      const channel = new FakeChannel();
+      const supabase = makeSupabase(channel);
+      return new SyncScheduler({
+        engine,
+        supabase: supabase as any,
+        networkObserver: makeReconnectSource(),
+        debounceMs: 400,
+      });
+    }
+
+    it('resolves only after the round it started has completed', async () => {
+      let resolveSync: (() => void) | null = null;
+      const engine = makeEngine({
+        sync: jest.fn(
+          () =>
+            new Promise<SyncSummary>((resolve) => {
+              resolveSync = () => resolve(OK_SUMMARY);
+            }),
+        ),
+      });
+      const scheduler = makeScheduler(engine);
+      scheduler.start(HH);
+
+      let settled = false;
+      const pending = scheduler.syncNow(HH).then(() => {
+        settled = true;
+      });
+
+      await flushMicrotasks();
+      expect(engine.sync).toHaveBeenCalledTimes(1);
+      expect(settled).toBe(false);
+
+      resolveSync!();
+      await pending;
+      expect(settled).toBe(true);
+    });
+
+    it('waits out an in-flight round and then runs a FRESH one', async () => {
+      const resolvers: (() => void)[] = [];
+      const engine = makeEngine({
+        sync: jest.fn(
+          () =>
+            new Promise<SyncSummary>((resolve) => {
+              resolvers.push(() => resolve(OK_SUMMARY));
+            }),
+        ),
+      });
+      const scheduler = makeScheduler(engine);
+      scheduler.start(HH);
+
+      // A trigger-driven round is already draining.
+      scheduler.requestSync(HH, { immediate: true });
+      await flushMicrotasks();
+      expect(engine.sync).toHaveBeenCalledTimes(1);
+
+      const pending = scheduler.syncNow(HH);
+      await flushMicrotasks();
+      // Still only the first round — syncNow is waiting, not piggybacking on
+      // a round that may have read the oplog before the caller's write.
+      expect(engine.sync).toHaveBeenCalledTimes(1);
+
+      resolvers[0]();
+      await flushMicrotasks();
+      expect(engine.sync).toHaveBeenCalledTimes(2);
+
+      resolvers[1]();
+      await expect(pending).resolves.toMatchObject({ transportFailed: false });
+    });
+
+    it('rejects when the round could not reach the server', async () => {
+      const engine = makeEngine({
+        sync: jest
+          .fn()
+          .mockResolvedValue({ transportFailed: true, pullBlocked: false, skipped: false }),
+      });
+      const scheduler = makeScheduler(engine);
+      scheduler.start(HH);
+
+      await expect(scheduler.syncNow(HH)).rejects.toThrow(/could not reach the server/);
+    });
+
+    it('rejects with the underlying error when engine.sync() throws', async () => {
+      const engine = makeEngine({ sync: jest.fn().mockRejectedValue(new Error('rpc exploded')) });
+      const scheduler = makeScheduler(engine);
+      scheduler.start(HH);
+
+      await expect(scheduler.syncNow(HH)).rejects.toThrow('rpc exploded');
+    });
+
+    it('rejects when the scheduler is not started', async () => {
+      const scheduler = makeScheduler(makeEngine());
+      await expect(scheduler.syncNow(HH)).rejects.toThrow(/not started/);
+    });
+
+    it('cancels a pending debounce rather than double-syncing after it', async () => {
+      const engine = makeEngine();
+      const scheduler = makeScheduler(engine);
+      scheduler.start(HH);
+
+      capturedWriteListener!(HH); // schedules a debounced round
+      await scheduler.syncNow(HH);
+      expect(engine.sync).toHaveBeenCalledTimes(1);
+
+      jest.advanceTimersByTime(1000);
+      await flushMicrotasks();
+      expect(engine.sync).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('requestSync', () => {
     it('immediate: true bypasses the debounce entirely, even mid-window', async () => {
       const engine = makeEngine();
@@ -670,8 +1108,8 @@ describe('SyncScheduler', () => {
       const engine = makeEngine({
         sync: jest.fn(
           () =>
-            new Promise<void>((resolve) => {
-              resolveSync = resolve;
+            new Promise<SyncSummary>((resolve) => {
+              resolveSync = () => resolve(OK_SUMMARY);
             }),
         ),
       });
@@ -729,8 +1167,8 @@ describe('SyncScheduler', () => {
       const engine = makeEngine({
         sync: jest.fn(
           () =>
-            new Promise<void>((resolve) => {
-              resolveSync = resolve;
+            new Promise<SyncSummary>((resolve) => {
+              resolveSync = () => resolve(OK_SUMMARY);
             }),
         ),
       });
@@ -759,5 +1197,72 @@ describe('SyncScheduler', () => {
       resolveSync!();
       await flushMicrotasks();
     });
+  });
+});
+
+describe('SyncScheduler.stopAndDrain (REG-11)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockAppStateStore.currentState = 'active';
+    mockAppStateStore.listeners = [];
+    capturedWriteListener = null;
+  });
+
+  it('unwires the triggers and resolves only once the in-flight round has settled', async () => {
+    // Account deletion wipes the local database right after this resolves —
+    // an engine still mid-apply would write into the emptied schema.
+    let finishRound: ((summary: SyncSummary) => void) | null = null;
+    const engine = makeEngine({
+      sync: jest.fn(
+        () =>
+          new Promise<SyncSummary>((resolve) => {
+            finishRound = resolve;
+          }),
+      ),
+    });
+    const channel = new FakeChannel();
+    const supabase = makeSupabase(channel);
+    const scheduler = new SyncScheduler({
+      engine,
+      supabase: supabase as never,
+      networkObserver: makeReconnectSource(),
+      debounceMs: 400,
+    });
+    scheduler.start(HH);
+
+    const round = scheduler.syncNow(HH);
+    await flushMicrotasks();
+    expect(engine.sync).toHaveBeenCalledWith(HH);
+
+    let drained = false;
+    const drain = scheduler.stopAndDrain().then(() => {
+      drained = true;
+    });
+
+    // Triggers are already gone, but the round has not finished.
+    expect(scheduler.isStarted).toBe(false);
+    await flushMicrotasks();
+    expect(drained).toBe(false);
+
+    finishRound!(OK_SUMMARY);
+    await drain;
+    expect(drained).toBe(true);
+    await round;
+  });
+
+  it('resolves immediately when no round is in flight', async () => {
+    const engine = makeEngine();
+    const channel = new FakeChannel();
+    const supabase = makeSupabase(channel);
+    const scheduler = new SyncScheduler({
+      engine,
+      supabase: supabase as never,
+      networkObserver: makeReconnectSource(),
+      debounceMs: 400,
+    });
+    scheduler.start(HH);
+
+    await expect(scheduler.stopAndDrain()).resolves.toBeUndefined();
+    expect(scheduler.isStarted).toBe(false);
   });
 });

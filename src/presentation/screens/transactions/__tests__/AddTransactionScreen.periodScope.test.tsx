@@ -31,6 +31,14 @@ const NOW = '2026-01-01T00:00:00.000Z';
 // the factory can't reference other top-level imports/consts.
 let mockRawDb: Database.Database;
 
+jest.mock('../../../boot/eveningLogPrompt', () => ({
+  rearmEveningLogPrompt: jest.fn().mockResolvedValue(undefined),
+  rearmBudgetNudges: jest.fn().mockResolvedValue(undefined),
+}));
+jest.mock('../../../../infrastructure/notifications/HouseholdNotifier', () => ({
+  householdNotifier: { notifyHousehold: jest.fn() },
+}));
+
 jest.mock('../../../../data/local/db', () => {
   const { drizzle } = require('drizzle-orm/better-sqlite3');
   const { openMigratedDb } = require('../../../../../tests/realsql/harness/openMigratedDb');
@@ -189,6 +197,10 @@ const makeNavProps = () => ({
   } as never,
   route: { key: 'AddTransaction', name: 'AddTransaction', params: undefined } as never,
 });
+
+// The first render pays this screen's whole module-load cost; on a loaded CI
+// worker that alone can exceed jest's 5s default.
+jest.setTimeout(15000);
 
 describe('AddTransactionScreen — envelope picker period scope (real SQLite)', () => {
   beforeEach(() => {

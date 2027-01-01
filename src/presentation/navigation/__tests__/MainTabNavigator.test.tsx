@@ -52,13 +52,6 @@ jest.mock('../../screens/settings/SettingsStackNavigator', () => {
 });
 
 // ─── Mock shared components ───────────────────────────────────────────────────
-jest.mock('../../components/shared/ToastHost', () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const React = require('react');
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { View } = require('react-native');
-  return { ToastHost: () => React.createElement(View, { testID: 'toast-host' }) };
-});
 jest.mock('../../components/shared/OfflineBanner', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const React = require('react');
@@ -87,9 +80,23 @@ describe('MainTabNavigator', () => {
       </NavigationContainer>,
     );
     expect(getByText('Dashboard')).toBeTruthy();
-    expect(getByText('Budget')).toBeTruthy();
+    expect(getByText('Transactions')).toBeTruthy();
     expect(getByText('Meters')).toBeTruthy();
     expect(getByText('Snowball')).toBeTruthy();
     expect(getByText('Settings')).toBeTruthy();
+  });
+
+  // UX2-3: ToastHost and ConfirmDialogHost now mount exactly once, at the
+  // app root (RootNavigator.test.tsx covers that they mount there
+  // unconditionally) — mounting them here too would double them up while
+  // Main is active.
+  it('does NOT mount its own ToastHost or ConfirmDialogHost (both live at the root now)', () => {
+    const { queryByTestId } = render(
+      <NavigationContainer>
+        <MainTabNavigator />
+      </NavigationContainer>,
+    );
+    expect(queryByTestId('toast-host')).toBeNull();
+    expect(queryByTestId('confirm-dialog-host')).toBeNull();
   });
 });

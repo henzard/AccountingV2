@@ -1,18 +1,44 @@
-import React, { useState, useEffect } from 'react';
-import { View, ScrollView, StyleSheet, Alert, Switch } from 'react-native';
-import { List, Surface, Divider, Button, SegmentedButtons } from 'react-native-paper';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { View, ScrollView, StyleSheet, Switch } from 'react-native';
+import {
+  List,
+  Surface,
+  Divider,
+  Button,
+  SegmentedButtons,
+  Portal,
+  Dialog,
+  TextInput,
+  HelperText,
+  Text,
+} from 'react-native-paper';
 import { useThemeStore } from '../../stores/themeStore';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAppStore } from '../../stores/appStore';
+import { useToastStore } from '../../stores/toastStore';
+import { useSyncStore } from '../../stores/syncStore';
+import { format } from 'date-fns';
 import { supabase } from '../../../data/remote/supabaseClient';
+import { db } from '../../../data/local/db';
+import { UpdateHouseholdPaydayDayUseCase } from '../../../domain/households/UpdateHouseholdPaydayDayUseCase';
+import { DrizzleUserConsentRepository } from '../../../data/repositories/DrizzleUserConsentRepository';
+import { RevokeSlipConsentUseCase } from '../../../domain/slipScanning/RevokeSlipConsentUseCase';
+import { confirm } from '../../components/shared/ConfirmDialogHost';
+import { ScoreProgressCard } from '../../components/scoreProgress/ScoreProgressCard';
 import { unregisterFcmToken } from '../../../infrastructure/notifications/FcmTokenRegistrar';
+import { resetWifiOnlyCache } from '../../../infrastructure/slipScanning/SupabaseSlipImageUploader';
 import { radius, spacing, fontSize } from '../../theme/tokens';
 import { useAppTheme } from '../../theme/useAppTheme';
 import type { SettingsScreenProps, RootStackParamList } from '../../navigation/types';
 
 const WIFI_ONLY_KEY = '@settings:slip_wifi_only';
+
+// Module-level singleton, same pattern as the other screens wiring this
+// repository (SlipScanningScreen.tsx) — cheap to construct, no per-render churn.
+const userConsentRepo = new DrizzleUserConsentRepository(db);
+const revokeSlipConsentUseCase = new RevokeSlipConsentUseCase(userConsentRepo);
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) => {
   const { colors } = useAppTheme();
@@ -29,15 +55,96 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
   const setThemePref = useThemeStore((s) => s.setPreference);
   const userId = session?.user?.id;
 
+  const paydayDay = useAppStore((s) => s.paydayDay);
+  const setPaydayDay = useAppStore((s) => s.setPaydayDay);
+  const enqueue = useToastStore((s) => s.enqueue);
+  const pendingSyncCount = useSyncStore((s) => s.pendingSyncCount);
+
   const [wifiOnly, setWifiOnly] = useState(false);
+
+  const [paydayDialogVisible, setPaydayDialogVisible] = useState(false);
+  const [paydayDayInput, setPaydayDayInput] = useState(String(paydayDay));
+  const [paydayError, setPaydayError] = useState<string | null>(null);
+  const [paydaySaving, setPaydaySaving] = useState(false);
+
+  // SET-1: slip-scan consent state, read fresh whenever the signed-in user
+  // changes (and on every mount of this screen) so a revoke made elsewhere
+  // is reflected here. Defaults to null (not consented / unknown) until
+  // resolved.
+  const [slipConsentAt, setSlipConsentAt] = useState<string | null>(null);
+  // A failed read is NOT "no consent": it must not hide Withdraw behind a
+  // state that looks like the user never agreed.
+  const [slipConsentLoadFailed, setSlipConsentLoadFailed] = useState(false);
+  const [withdrawingConsent, setWithdrawingConsent] = useState(false);
 
   useEffect(() => {
     AsyncStorage.getItem(WIFI_ONLY_KEY).then((v) => setWifiOnly(v === 'true'));
   }, []);
 
+  const consentLoadSeq = useRef(0);
+  const loadSlipConsent = useCallback((): void => {
+    const seq = ++consentLoadSeq.current;
+    if (!userId) {
+      setSlipConsentAt(null);
+      setSlipConsentLoadFailed(false);
+      return;
+    }
+    userConsentRepo
+      .get(userId)
+      .then((row) => {
+        if (seq !== consentLoadSeq.current) return;
+        setSlipConsentAt(row?.slipScanConsentAt ?? null);
+        setSlipConsentLoadFailed(false);
+      })
+      .catch(() => {
+        if (seq !== consentLoadSeq.current) return;
+        setSlipConsentLoadFailed(true);
+      });
+  }, [userId]);
+
+  // On mount / user change, and again whenever the screen regains focus: the
+  // stack keeps Settings mounted while the consent screen is open, so
+  // agreeing there and coming back must show Withdraw without a remount.
+  useEffect(() => {
+    loadSlipConsent();
+    const unsubscribe =
+      typeof navigation?.addListener === 'function'
+        ? navigation.addListener('focus', loadSlipConsent)
+        : undefined;
+    return () => {
+      consentLoadSeq.current += 1;
+      unsubscribe?.();
+    };
+  }, [loadSlipConsent, navigation]);
+
+  const handleWithdrawSlipConsent = async (): Promise<void> => {
+    if (!userId || withdrawingConsent) return;
+    const confirmed = await confirm({
+      title: 'Withdraw slip scanning consent?',
+      message:
+        "Slip scanning will stop working until you agree again. Slips and transactions you've already scanned are kept.",
+      confirmLabel: 'Withdraw',
+      destructive: true,
+    });
+    if (!confirmed) return;
+    setWithdrawingConsent(true);
+    try {
+      const result = await revokeSlipConsentUseCase.execute({ userId });
+      if (result.success) {
+        setSlipConsentAt(null);
+        enqueue('Slip scanning consent withdrawn', 'success');
+      } else {
+        enqueue("We couldn't withdraw consent. Please try again.", 'error');
+      }
+    } finally {
+      setWithdrawingConsent(false);
+    }
+  };
+
   const handleWifiOnlyToggle = async (value: boolean): Promise<void> => {
     setWifiOnly(value);
     await AsyncStorage.setItem(WIFI_ONLY_KEY, String(value));
+    resetWifiOnlyCache();
   };
 
   const rootNavigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
@@ -57,11 +164,59 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
     // on any sign-out (including token expiry) so we don't duplicate it here.
   };
 
-  const confirmSignOut = (): void => {
-    Alert.alert('Sign out?', 'You will need to sign in again to access your data.', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Sign out', style: 'destructive', onPress: handleSignOut },
-    ]);
+  const confirmSignOut = async (): Promise<void> => {
+    const message =
+      pendingSyncCount > 0
+        ? `${pendingSyncCount} change${pendingSyncCount === 1 ? '' : 's'} ${pendingSyncCount === 1 ? "hasn't" : "haven't"} synced yet. They stay on this phone and will sync when you sign back in on it — but they will be lost if you uninstall the app or switch phones. Sign out anyway?`
+        : 'You will need to sign in again to access your data.';
+    const confirmed = await confirm({
+      title: 'Sign out?',
+      message,
+      confirmLabel: 'Sign out',
+      destructive: true,
+    });
+    if (confirmed) {
+      await handleSignOut();
+    }
+  };
+
+  const openPaydayDialog = (): void => {
+    setPaydayDayInput(String(paydayDay));
+    setPaydayError(null);
+    setPaydayDialogVisible(true);
+  };
+
+  const handleSavePaydayDay = async (): Promise<void> => {
+    setPaydayError(null);
+    const day = Number.parseInt(paydayDayInput, 10);
+    if (!Number.isInteger(day) || String(day) !== paydayDayInput.trim() || day < 1 || day > 28) {
+      setPaydayError('Enter a day between 1 and 28');
+      return;
+    }
+    if (!householdId) return;
+
+    setPaydaySaving(true);
+    try {
+      const uc = new UpdateHouseholdPaydayDayUseCase(db, householdId, day);
+      const result = await uc.execute();
+      if (!result.success) {
+        setPaydayError(result.error.message);
+        return;
+      }
+      setPaydayDay(day);
+      setPaydayDialogVisible(false);
+      const { collidedEnvelopeCount } = result.data;
+      enqueue(
+        collidedEnvelopeCount > 0
+          ? `Payday updated. ${collidedEnvelopeCount} envelope${collidedEnvelopeCount === 1 ? '' : 's'} already existed in the new month and were left as they were.`
+          : 'Payday updated',
+        'success',
+      );
+    } catch (e) {
+      setPaydayError(e instanceof Error ? e.message : 'Something went wrong.');
+    } finally {
+      setPaydaySaving(false);
+    }
   };
 
   return (
@@ -69,6 +224,17 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
       style={[styles.flex, { backgroundColor: colors.background }]}
       contentContainerStyle={styles.content}
     >
+      <List.Section>
+        <List.Subheader style={styles.subheader}>Progress</List.Subheader>
+        {/* The real score/level surface (P1): the last CLOSED period's score
+            with its breakdown, the trend behind it, and what the next level
+            takes. The `Lv…` badge in the Household row below is the same
+            level, kept where people already look for it. */}
+        <View style={styles.section}>
+          <ScoreProgressCard />
+        </View>
+      </List.Section>
+
       <List.Section>
         <List.Subheader style={styles.subheader}>Household</List.Subheader>
         <Surface style={[styles.section, { backgroundColor: colors.surface }]} elevation={0}>
@@ -89,16 +255,36 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
           />
           <Divider />
           <List.Item
+            title="Household members"
+            description="See who is in this household, remove members, or leave"
+            left={(props) => <List.Icon {...props} icon="account-group-outline" />}
+            right={(props) => <List.Icon {...props} icon="chevron-right" />}
+            onPress={() => {
+              if (householdId) {
+                rootNavigation.navigate('HouseholdMembers', {
+                  householdId,
+                  householdName: currentHousehold?.name ?? 'My Household',
+                });
+              }
+            }}
+            disabled={!householdId}
+            testID="household-members-row"
+          />
+          <Divider />
+          <List.Item
             title="Invite Member"
             description="Share an invite code"
             left={(props) => <List.Icon {...props} icon="account-plus-outline" />}
             right={(props) => <List.Icon {...props} icon="chevron-right" />}
-            onPress={() =>
-              rootNavigation.navigate('ShareInvite', {
-                householdId: householdId!,
-                householdName: currentHousehold?.name ?? 'My Household',
-              })
-            }
+            onPress={() => {
+              if (householdId) {
+                rootNavigation.navigate('ShareInvite', {
+                  householdId,
+                  householdName: currentHousehold?.name ?? 'My Household',
+                });
+              }
+            }}
+            disabled={!householdId}
           />
           <Divider />
           <List.Item
@@ -107,6 +293,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
             left={(props) => <List.Icon {...props} icon="account-multiple-plus-outline" />}
             right={(props) => <List.Icon {...props} icon="chevron-right" />}
             onPress={() => rootNavigation.navigate('JoinHousehold')}
+          />
+          <Divider />
+          <List.Item
+            title="Payday"
+            description={`Day ${paydayDay} of the month`}
+            left={(props) => <List.Icon {...props} icon="calendar-month-outline" />}
+            right={(props) => <List.Icon {...props} icon="chevron-right" />}
+            onPress={openPaydayDialog}
+            testID="payday-day-item"
           />
           {availableHouseholds.length > 1 && (
             <>
@@ -138,7 +333,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
         />
         <Divider />
         <List.Item
-          title="Sync Health"
+          title="Sync status"
           description="Sync status, pending changes, and items needing attention"
           left={(props) => <List.Icon {...props} icon="sync" />}
           right={(props) => <List.Icon {...props} icon="chevron-right" />}
@@ -177,7 +372,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
           <Divider />
           <List.Item
             title="Privacy — Slip scanning consent"
-            description="Manage your consent"
+            description={
+              // SET-1: show the recorded state (date) once consent has been
+              // granted, instead of always saying "Manage your consent".
+              slipConsentLoadFailed
+                ? 'Couldn’t load your consent status'
+                : slipConsentAt
+                  ? `Consented on ${format(new Date(slipConsentAt), 'MMM d, yyyy')}`
+                  : 'Manage your consent'
+            }
             left={(props) => <List.Icon {...props} icon="shield-account-outline" />}
             right={(props) => <List.Icon {...props} icon="chevron-right" />}
             onPress={() =>
@@ -196,6 +399,31 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
             }
             testID="slip-consent-item"
           />
+          {slipConsentLoadFailed && (
+            <>
+              <Divider />
+              <List.Item
+                title="Try again"
+                description="Reload your slip scanning consent status"
+                left={(props) => <List.Icon {...props} icon="refresh" />}
+                onPress={loadSlipConsent}
+                testID="slip-consent-retry-item"
+              />
+            </>
+          )}
+          {slipConsentAt !== null && (
+            <>
+              <Divider />
+              <List.Item
+                title="Withdraw consent"
+                description="Slip scanning stops working until you agree again"
+                left={(props) => <List.Icon {...props} icon="shield-off-outline" />}
+                onPress={handleWithdrawSlipConsent}
+                disabled={withdrawingConsent}
+                testID="withdraw-slip-consent-item"
+              />
+            </>
+          )}
           <Divider />
           <List.Item
             title="Upload on Wi-Fi only"
@@ -241,7 +469,86 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
         >
           Sign out
         </Button>
+        <Button
+          mode="text"
+          onPress={() => navigation.navigate('DeleteAccount')}
+          textColor={colors.error}
+          accessibilityLabel="Delete account"
+          testID="delete-account-row"
+        >
+          Delete account
+        </Button>
       </View>
+
+      {/* SET-2: there was previously no way to see the installed build —
+          CD stamps the real version (1.1.<run>) natively only. This env var
+          is wired by the CD workflow; unset (e.g. a local dev build) falls
+          back to an honest label instead of a stale "1.0.0". */}
+      <List.Section>
+        <List.Subheader style={styles.subheader}>About</List.Subheader>
+        <Surface style={[styles.section, { backgroundColor: colors.surface }]} elevation={0}>
+          <List.Item
+            title="Version"
+            description={process.env.EXPO_PUBLIC_APP_VERSION ?? 'development build'}
+            left={(props) => <List.Icon {...props} icon="information-outline" />}
+            testID="about-version"
+          />
+        </Surface>
+      </List.Section>
+
+      <Portal>
+        <Dialog
+          visible={paydayDialogVisible}
+          onDismiss={() => setPaydayDialogVisible(false)}
+          testID="payday-dialog"
+        >
+          <Dialog.Title>Change payday</Dialog.Title>
+          <Dialog.Content>
+            <Text
+              variant="bodyMedium"
+              style={{ marginBottom: spacing.base, color: colors.onSurfaceVariant }}
+            >
+              Your current budget month will restart from this day.
+            </Text>
+            <TextInput
+              label="Day of month (1–28)"
+              value={paydayDayInput}
+              onChangeText={setPaydayDayInput}
+              keyboardType="numeric"
+              mode="outlined"
+              disabled={paydaySaving}
+              testID="payday-day-input"
+            />
+            {paydayError !== null && (
+              <HelperText type="error" visible testID="payday-error">
+                {paydayError}
+              </HelperText>
+            )}
+            {paydayError === null && (
+              <HelperText type="info" visible testID="payday-helper">
+                Paid on the 29th–31st or at month-end? Use 28.
+              </HelperText>
+            )}
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button
+              onPress={() => setPaydayDialogVisible(false)}
+              disabled={paydaySaving}
+              testID="payday-cancel"
+            >
+              Cancel
+            </Button>
+            <Button
+              onPress={handleSavePaydayDay}
+              loading={paydaySaving}
+              disabled={paydaySaving}
+              testID="payday-save"
+            >
+              Save
+            </Button>
+          </Dialog.Actions>
+        </Dialog>
+      </Portal>
     </ScrollView>
   );
 };
