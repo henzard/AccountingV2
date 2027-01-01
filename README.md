@@ -8,7 +8,7 @@ A personal finance and household budgeting app for Android, built on Dave Ramsey
 
 - **Envelope budgeting** — Allocate monthly income across spending categories; track spend vs. budget in real time
 - **Transactions** — Log spending against envelopes, grouped by budget period
-- **CSV Import** — Batch-load transactions from bank statement CSVs with automatic deduplication and envelope mapping
+- **CSV Import** — Parses bank statement CSVs into transactions, booking debits as spending and credits as income or refunds, with deduplication and keyword envelope mapping ([docs](docs/import-csv.md)). Domain layer only for now; the in-app screen is still to come.
 - **Debt snowball** — Add debts, log payments, simulate payoff timeline with minimum payment rollover
 - **Meter readings** — Track electricity, water, and vehicle odometer consumption; anomaly detection flags readings >20% outside the 3-month rolling average
 - **Ramsey Score** — 0–100 gamification score across logging consistency, envelope discipline, meter tracking, and Baby Steps progress

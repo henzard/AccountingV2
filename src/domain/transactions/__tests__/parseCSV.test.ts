@@ -81,24 +81,28 @@ describe('parseCSV', () => {
     expect(result.rows![1].amount).toBe(8500);
   });
 
-  it('handles negative amounts (parentheses)', () => {
+  it('keeps the sign of a bracketed negative amount', () => {
     const csv = `Date,Description,Amount
 2026-09-15,Refund,(50.00)`;
 
     const result = parseCSV(csv);
 
     expect(result.success).toBe(true);
-    expect(result.rows![0].amount).toBe(5000); // Always positive
+    // Signed, not absolute: the sign is what tells the importer which way the
+    // money moved. Flattening it here made every credit import as spending.
+    expect(result.rows![0].amount).toBe(-5000);
   });
 
-  it('handles negative amounts (minus sign)', () => {
+  it('keeps the sign of a minus-signed amount', () => {
     const csv = `Date,Description,Amount
 2026-09-15,Refund,-50.00`;
 
     const result = parseCSV(csv);
 
     expect(result.success).toBe(true);
-    expect(result.rows![0].amount).toBe(5000); // Always positive
+    // Signed, not absolute: the sign is what tells the importer which way the
+    // money moved. Flattening it here made every credit import as spending.
+    expect(result.rows![0].amount).toBe(-5000);
   });
 
   it('parses DD/MM/YYYY date format', () => {
@@ -262,5 +266,55 @@ invalid-date,Invalid,not-a-number`;
 
     expect(result.success).toBe(true);
     expect(result.rows![0].amount).toBe(1100);
+  });
+});
+
+describe('parseCSV — signs survive parsing', () => {
+  it('reports debits and credits with opposite signs', () => {
+    const csv = [
+      'Date,Description,Amount',
+      '2026-09-15,Pick n Pay,-125.50',
+      '2026-09-25,Salary ACME,30000.00',
+      '2026-09-26,Shell,(85.00)',
+    ].join('\n');
+
+    const result = parseCSV(csv);
+
+    expect(result.success).toBe(true);
+    expect(result.rows?.map((row) => row.amount)).toEqual([-12550, 3000000, -8500]);
+  });
+
+  it('keeps the sign through currency symbols and thousands separators', () => {
+    const csv = ['Date,Description,Amount', '2026-09-15,Big spend,"-R 1 234,56"'].join('\n');
+
+    const result = parseCSV(csv);
+
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(-123456);
+  });
+});
+
+describe('parseCSV — where the bank puts the sign', () => {
+  it.each([
+    ['minus before the symbol', '"-R 1 234,56"', -123456],
+    ['minus after the symbol', '"R -1 234,56"', -123456],
+    ['trailing minus', '"1 234,56-"', -123456],
+    ['brackets', '"(R 1 234,56)"', -123456],
+    ['no sign at all', '"R 1 234,56"', 123456],
+  ])('reads %s', (_label, amountField, expected) => {
+    const csv = ['Date,Description,Amount', `2026-09-15,Row,${amountField}`].join('\n');
+
+    const result = parseCSV(csv);
+
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(expected);
+  });
+
+  it('does not treat a hyphen inside the digits as a sign', () => {
+    const csv = ['Date,Description,Amount', '2026-09-15,Row,"1234.56"'].join('\n');
+
+    const result = parseCSV(csv);
+
+    expect(result.rows?.[0].amount).toBe(123456);
   });
 });

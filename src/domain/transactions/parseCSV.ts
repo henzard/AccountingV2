@@ -111,7 +111,11 @@ export function parseCSV(csvContent: string, options: ParseCSVOptions = {}): Par
     rows.push({
       date,
       description: descStr,
-      amount: Math.abs(amountCents), // Always positive for spending
+      // Signed, exactly as the statement wrote it. Discarding the sign here was
+      // the defect that made every credit — salary, refund, transfer in — import
+      // as spending of the same size. ImportCSVUseCase decides what a sign MEANS
+      // via its `amountConvention`; the parser's job is to report, not to judge.
+      amount: amountCents,
       payee: payeeStr,
     });
   }
@@ -201,12 +205,28 @@ function parseAmount(
 
   let cleaned = amountStr.trim();
 
-  // Remove currency symbols and leading/trailing whitespace
-  cleaned = cleaned.replace(/^[R$£€¥₹\s]+/, '').replace(/[R$£€¥₹\s]+$/, '');
+  // Read the sign BEFORE stripping currency symbols. Stripping first left the
+  // minus of "-R 1 234,56" stranded in front of an unstripped "R", and the whole
+  // row failed to parse. Banks put the sign in all three places:
+  //   -R 1 234,56   (before the symbol)
+  //   R -1 234,56   (after it)
+  //   1 234,56-     (trailing, common in older exports)
+  // and brackets instead of a minus. Only a minus that sits outside the digits
+  // counts, so an inner hyphen never silently flips a row's direction.
+  const firstDigit = cleaned.search(/\d/);
+  const isNegative =
+    (cleaned.startsWith('(') && cleaned.endsWith(')')) ||
+    (firstDigit >= 0 && cleaned.slice(0, firstDigit).includes('-')) ||
+    cleaned.endsWith('-');
 
-  // Handle negative amounts (parentheses or minus)
-  const isNegative = cleaned.startsWith('-') || (cleaned.startsWith('(') && cleaned.endsWith(')'));
-  cleaned = cleaned.replace(/[()-]/g, '').trim();
+  // Now remove the sign characters, then the currency symbols and any padding
+  // they leave behind. Inner spaces survive: "1 234,56" still needs them for
+  // thousands-separator detection below.
+  cleaned = cleaned.replace(/[()-]/g, '');
+  cleaned = cleaned
+    .replace(/^[R$£€¥₹\s]+/, '')
+    .replace(/[R$£€¥₹\s]+$/, '')
+    .trim();
 
   // Auto-detect format if needed
   if (decimalSep === 'auto' || thousandsSep === 'auto') {

@@ -42,9 +42,11 @@ function makeFakeRepo(): SyncedRepo & { insert: jest.Mock } {
   };
 }
 
+// Amounts are SIGNED as a bank statement writes them: a purchase is a debit,
+// and under the default 'debits-negative' convention a debit is negative.
 const sampleRows: CSVTransactionRow[] = [
-  { date: '2026-09-15', description: 'Pick n Pay', amount: 12550, payee: 'Pick n Pay' },
-  { date: '2026-09-16', description: 'Shell Fuel', amount: 8500, payee: 'Shell' },
+  { date: '2026-09-15', description: 'Pick n Pay', amount: -12550, payee: 'Pick n Pay' },
+  { date: '2026-09-16', description: 'Shell Fuel', amount: -8500, payee: 'Shell' },
 ];
 
 describe('ImportCSVUseCase', () => {
@@ -223,9 +225,9 @@ describe('ImportCSVUseCase', () => {
         householdId: 'hh-1',
         envelopeId: 'env-default',
         rows: [
-          { date: '2026-09-15', description: 'Pick n Pay Groceries', amount: 12550 },
-          { date: '2026-09-16', description: 'Shell Fuel Station', amount: 8500 },
-          { date: '2026-09-17', description: 'Random Store', amount: 5000 },
+          { date: '2026-09-15', description: 'Pick n Pay Groceries', amount: -12550 },
+          { date: '2026-09-16', description: 'Shell Fuel Station', amount: -8500 },
+          { date: '2026-09-17', description: 'Random Store', amount: -5000 },
         ],
         keywordMapping: {
           groceries: 'env-groceries',
@@ -295,7 +297,7 @@ describe('ImportCSVUseCase', () => {
     }
   });
 
-  it('rejects rows with zero or negative amounts', async () => {
+  it('rejects zero-amount rows, and credits it has nowhere to put', async () => {
     const repo = makeFakeRepo();
 
     const uc = new ImportCSVUseCase(
@@ -305,9 +307,11 @@ describe('ImportCSVUseCase', () => {
         householdId: 'hh-1',
         envelopeId: 'env-1',
         rows: [
-          { date: '2026-09-15', description: 'Valid', amount: 12550 },
+          { date: '2026-09-15', description: 'Valid', amount: -12550 },
           { date: '2026-09-16', description: 'Zero', amount: 0 },
-          { date: '2026-09-17', description: 'Negative', amount: -100 },
+          // A credit, with no income envelope given and no keyword to tie it to
+          // a spending envelope: reported, never booked as spending.
+          { date: '2026-09-17', description: 'Deposit', amount: 100 },
         ],
       },
       { repo },
@@ -319,7 +323,11 @@ describe('ImportCSVUseCase', () => {
     if (result.success) {
       expect(result.data.imported).toBe(1);
       expect(result.data.errors).toHaveLength(2);
-      expect(result.data.errors[0].reason).toContain('greater than zero');
+      expect(result.data.errors[0].reason).toContain('must not be zero');
+      expect(result.data.errors[1].reason).toContain('no income envelope');
+      // The credit was NOT turned into spending.
+      expect(repo.insert).toHaveBeenCalledTimes(1);
+      expect(repo.insert.mock.calls[0][0].amount_cents).toBe(12550);
     }
   });
 
@@ -356,7 +364,7 @@ describe('ImportCSVUseCase', () => {
       {
         householdId: 'hh-1',
         envelopeId: 'env-1',
-        rows: [{ date: '2026-09-15', description: 'Test', amount: 10000 }],
+        rows: [{ date: '2026-09-15', description: 'Test', amount: -10000 }],
       },
       { repo },
     );
@@ -379,7 +387,7 @@ describe('ImportCSVUseCase', () => {
       {
         householdId: 'hh-1',
         envelopeId: 'env-1',
-        rows: [{ date: '2026-09-15', description: 'Test', amount: 10000 }],
+        rows: [{ date: '2026-09-15', description: 'Test', amount: -10000 }],
       },
       { repo },
     );
@@ -403,7 +411,7 @@ describe('ImportCSVUseCase', () => {
       {
         householdId: 'hh-1',
         envelopeId: 'env-1',
-        rows: [{ date: '2026-09-15', description: 'Test', amount: 10000 }],
+        rows: [{ date: '2026-09-15', description: 'Test', amount: -10000 }],
       },
       { repo },
     );
