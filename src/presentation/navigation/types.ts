@@ -75,6 +75,7 @@ export type SettingsStackParamList = {
   SyncHealth: undefined;
   CrashLog: undefined;
   DeleteAccount: undefined;
+  McpAccess: undefined;
 };
 
 export type MainTabParamList = {
@@ -161,6 +162,8 @@ export type NotificationPreferencesScreenProps = NativeStackScreenProps<
 >;
 
 export type SyncHealthScreenProps = NativeStackScreenProps<SettingsStackParamList, 'SyncHealth'>;
+
+export type McpAccessScreenRouteProps = NativeStackScreenProps<SettingsStackParamList, 'McpAccess'>;
 
 export type HouseholdPickerScreenProps = NativeStackScreenProps<
   RootStackParamList,
