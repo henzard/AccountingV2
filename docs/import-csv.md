@@ -76,14 +76,26 @@ not usable, rather than part-importing into an envelope the app no longer shows.
 
 ### Dates
 
-`YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY`, auto-detected by default. Pass
-`dateFormat` to pin it — worth doing when days and months are both ≤ 12 and the
-format is genuinely ambiguous.
+`YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY`, auto-detected by default.
+
+Auto-detection can only resolve `05/09/2026` by convention, and it reads it as
+**MM/DD** — so pass `dateFormat: 'DD/MM/YYYY'` for a South African statement.
+An explicit format is honoured for every day of the month; only auto-detection
+uses the day > 12 test to disambiguate.
+
+Impossible dates (`2026-02-30`, `2026-13-40`, a 29 February in a common year)
+are rejected as row errors rather than stored as written.
 
 ### Amounts
 
 Currency symbols (`R`, `$`, `£`, `€`, `¥`, `₹`) are stripped. Decimal and
 thousands separators are auto-detected, so both `1,234.56` and `1 234,56` parse.
+An explicitly passed `decimalSeparator` or `thousandsSeparator` is never
+overridden by detection.
+
+An amount with trailing text (`12.50oops`) is a row error. It used to parse as
+R1,250.00 — `parseFloat` kept the leading digits, and the trailing text also
+defeated decimal detection.
 
 The sign is read wherever the bank puts it:
 
@@ -104,6 +116,13 @@ Date,Description,Amount
 2026-09-15,Pick n Pay,"1 234,56"
 2026-09-16,Shell,"R 850,00"
 ```
+
+### Records
+
+A newline inside a quoted field is part of that field, so a multi-line
+description survives intact. Blank lines are skipped, and reported line numbers
+refer to the original file, counting the lines a quoted field spans. `CRLF`
+endings are handled.
 
 ### Columns
 

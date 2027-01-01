@@ -44,17 +44,13 @@ export interface ParseCSVResult {
  * - Validation and error reporting
  */
 export function parseCSV(csvContent: string, options: ParseCSVOptions = {}): ParseCSVResult {
-  const lines = csvContent
-    .trim()
-    .split('\n')
-    .filter((line) => line.trim().length > 0);
+  const records = splitRecords(csvContent);
 
-  if (lines.length < 2) {
+  if (records.length < 2) {
     return { success: false, errors: ['CSV must have at least a header row and one data row'] };
   }
 
-  const headerLine = lines[0];
-  const headers = parseCSVLine(headerLine);
+  const headers = parseCSVLine(records[0].text);
 
   // Determine column indices
   const columnMapping = options.columnMapping || {};
@@ -76,9 +72,12 @@ export function parseCSV(csvContent: string, options: ParseCSVOptions = {}): Par
   const rows: CSVTransactionRow[] = [];
   const errors: string[] = [];
 
-  for (let i = 1; i < lines.length; i++) {
-    const lineNum = i + 1;
-    const fields = parseCSVLine(lines[i]);
+  for (let i = 1; i < records.length; i++) {
+    // The record's OWN first line in the original file, not its index among the
+    // surviving records: a blank line before a bad row used to shift every
+    // reported line number, sending the reader to the wrong place.
+    const lineNum = records[i].line;
+    const fields = parseCSVLine(records[i].text);
 
     if (fields.length < Math.max(dateCol, descCol, amountCol) + 1) {
       errors.push(`Line ${lineNum}: Not enough columns`);
@@ -127,6 +126,58 @@ export function parseCSV(csvContent: string, options: ParseCSVOptions = {}): Par
   return { success: true, rows, errors: errors.length > 0 ? errors : undefined };
 }
 
+/**
+ * Splits CSV text into logical records, each with the line it started on.
+ *
+ * A newline inside a quoted field is part of the field, not a record boundary —
+ * a multi-line description ("Store\nBranch") used to be torn into two rows, one
+ * with a truncated description and one reported as a bad row. Blank lines are
+ * dropped, but their offsets are kept so reported line numbers still point at
+ * the right line of the original file.
+ */
+function splitRecords(csvContent: string): Array<{ text: string; line: number }> {
+  const normalized = csvContent.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const records: Array<{ text: string; line: number }> = [];
+
+  let current = '';
+  let inQuotes = false;
+  let line = 1;
+  let recordStartLine = 1;
+
+  const flush = (): void => {
+    if (current.trim().length > 0) records.push({ text: current, line: recordStartLine });
+    current = '';
+  };
+
+  for (let i = 0; i < normalized.length; i++) {
+    const char = normalized[i];
+
+    if (char === '"') {
+      // Keep the quotes: parseCSVLine does the unescaping.
+      if (inQuotes && normalized[i + 1] === '"') {
+        current += '""';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+        current += char;
+      }
+    } else if (char === '\n') {
+      line++;
+      if (inQuotes) {
+        current += char;
+      } else {
+        flush();
+        recordStartLine = line;
+      }
+    } else {
+      current += char;
+    }
+  }
+
+  flush();
+  return records;
+}
+
 function parseCSVLine(line: string): string[] {
   const result: string[] = [];
   let current = '';
@@ -159,6 +210,33 @@ function findColumn(headers: string[], target: string): number {
   return headers.findIndex((h) => h.toLowerCase().trim() === targetLower);
 }
 
+/**
+ * Builds an ISO date, or null when the calendar has no such day.
+ *
+ * `2026-02-30` and `2026-13-40` used to pass through untouched and be stored as
+ * transaction dates. The round-trip through UTC catches month and day bounds and
+ * leap years together, without a table of month lengths.
+ */
+function toIsoDate(yearStr: string, monthStr: string, dayStr: string): string | null {
+  const year = parseInt(yearStr, 10);
+  const month = parseInt(monthStr, 10);
+  const day = parseInt(dayStr, 10);
+
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return `${yearStr}-${monthStr.padStart(2, '0')}-${dayStr.padStart(2, '0')}`;
+}
+
 function parseDate(dateStr: string, format: ParseCSVOptions['dateFormat'] = 'auto'): string | null {
   if (!dateStr) return null;
 
@@ -167,29 +245,32 @@ function parseDate(dateStr: string, format: ParseCSVOptions['dateFormat'] = 'aut
     const isoMatch = dateStr.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
     if (isoMatch) {
       const [, year, month, day] = isoMatch;
-      return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+      return toIsoDate(year, month, day);
     }
   }
 
+  const slashMatch = dateStr.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+
   // Try DD/MM/YYYY
   if (format === 'auto' || format === 'DD/MM/YYYY') {
-    const ddmmMatch = dateStr.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
-    if (ddmmMatch) {
-      const [, day, month, year] = ddmmMatch;
-      const d = parseInt(day, 10);
-      // If day > 12, it must be DD/MM/YYYY format (can't be MM/DD)
-      if (d > 12) {
-        return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+    if (slashMatch) {
+      const [, day, month, year] = slashMatch;
+      // An EXPLICIT 'DD/MM/YYYY' states what the file is; it is not a guess to
+      // be second-guessed. Requiring day > 12 here rejected every date in the
+      // first twelve days of a month — about 40% of a statement — because the
+      // MM/DD fallback below is gated on the format too. The ambiguity test
+      // belongs to auto-detection alone.
+      if (format === 'DD/MM/YYYY' || parseInt(day, 10) > 12) {
+        return toIsoDate(year, month, day);
       }
     }
   }
 
   // Try MM/DD/YYYY
   if (format === 'auto' || format === 'MM/DD/YYYY') {
-    const mmddMatch = dateStr.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
-    if (mmddMatch) {
-      const [, month, day, year] = mmddMatch;
-      return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+    if (slashMatch) {
+      const [, month, day, year] = slashMatch;
+      return toIsoDate(year, month, day);
     }
   }
 
@@ -235,6 +316,14 @@ function parseAmount(
     .replace(/^[R$£€¥₹\s]+/, '')
     .replace(/[R$£€¥₹\s]+$/, '')
     .trim();
+
+  // What the caller actually asked for. Inference below assigns BOTH separators
+  // whenever EITHER is 'auto', so an explicit decimalSeparator was silently
+  // overwritten: "12,5" with { decimalSeparator: ',' } took the lone-comma
+  // branch, which decided the comma was a thousands separator, and R12.50
+  // imported as R125.00 with no error. The caller's choice wins at the end.
+  const explicitDecimal = decimalSep === 'auto' ? null : decimalSep;
+  const explicitThousands = thousandsSep === 'auto' ? null : thousandsSep;
 
   // Auto-detect format if needed
   if (decimalSep === 'auto' || thousandsSep === 'auto') {
@@ -299,6 +388,18 @@ function parseAmount(
     }
   }
 
+  // Whatever was inferred, an explicit option is the truth about this file.
+  if (explicitDecimal !== null) decimalSep = explicitDecimal;
+  if (explicitThousands !== null) thousandsSep = explicitThousands;
+
+  // One character cannot be both. When an explicit decimal collides with an
+  // inferred grouping character, the explicit one stands and grouping is
+  // dropped rather than eating the decimal.
+  if (decimalSep === thousandsSep) {
+    thousandsSep = explicitThousands !== null && explicitDecimal === null ? thousandsSep : '';
+    if (thousandsSep === decimalSep) thousandsSep = '';
+  }
+
   // Now clean up: remove thousands separator, keep decimal
   if (thousandsSep === ',') {
     cleaned = cleaned.replace(/,/g, '');
@@ -312,6 +413,13 @@ function parseAmount(
   if (decimalSep === ',') {
     cleaned = cleaned.replace(',', '.');
   }
+
+  // Validate the WHOLE token. parseFloat stops at the first character it cannot
+  // use and keeps what it has, so "12.50oops" came back as a valid amount — and
+  // because the trailing text also defeated decimal detection, it was read as
+  // R1,250.00 rather than R12.50. A hundredfold error, reported as success.
+  // A leading-dot amount (".5") parsed before this check and still should.
+  if (!/^(\d+(\.\d+)?|\.\d+)$/.test(cleaned)) return null;
 
   const parsed = parseFloat(cleaned);
   if (isNaN(parsed)) return null;
