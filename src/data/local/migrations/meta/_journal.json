@@ -119,6 +119,13 @@
       "when": 1782518400000,
       "tag": "0016_envelope_contributions",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798761600000,
+      "tag": "0017_transaction_hash",
+      "breakpoints": true
     }
   ]
 }
