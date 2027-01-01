@@ -213,16 +213,24 @@ function parseAmount(
   //   1 234,56-     (trailing, common in older exports)
   // and brackets instead of a minus. Only a minus that sits outside the digits
   // counts, so an inner hyphen never silently flips a row's direction.
-  const firstDigit = cleaned.search(/\d/);
-  const isNegative =
-    (cleaned.startsWith('(') && cleaned.endsWith(')')) ||
-    (firstDigit >= 0 && cleaned.slice(0, firstDigit).includes('-')) ||
-    cleaned.endsWith('-');
+  // Take the outer currency symbol and padding off first, so the sign is read
+  // against the number itself. Brackets sit on either side of the symbol
+  // depending on the bank — "(R 50,00)" and "R (50,00)" both occur — and
+  // checking only the raw string missed the second, which then imported as a
+  // CREDIT under the default convention: a debit booked as income.
+  const bare = cleaned.replace(/^[R$£€¥₹\s]+/, '').replace(/[R$£€¥₹\s]+$/, '');
 
-  // Now remove the sign characters, then the currency symbols and any padding
-  // they leave behind. Inner spaces survive: "1 234,56" still needs them for
+  const firstDigit = bare.search(/\d/);
+  const isNegative =
+    (bare.startsWith('(') && bare.endsWith(')')) ||
+    (cleaned.startsWith('(') && cleaned.endsWith(')')) ||
+    (firstDigit >= 0 && bare.slice(0, firstDigit).includes('-')) ||
+    bare.endsWith('-');
+
+  // Now remove the sign characters, then any currency symbol the brackets were
+  // hiding. Inner spaces survive: "1 234,56" still needs them for
   // thousands-separator detection below.
-  cleaned = cleaned.replace(/[()-]/g, '');
+  cleaned = bare.replace(/[()-]/g, '');
   cleaned = cleaned
     .replace(/^[R$£€¥₹\s]+/, '')
     .replace(/[R$£€¥₹\s]+$/, '')

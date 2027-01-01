@@ -311,10 +311,29 @@ describe('parseCSV — where the bank puts the sign', () => {
   });
 
   it('does not treat a hyphen inside the digits as a sign', () => {
-    const csv = ['Date,Description,Amount', '2026-09-15,Row,"1234.56"'].join('\n');
+    // The hyphen is inside the number, so it is not a sign: the parser strips it
+    // and reads the row as positive. Were sign detection loosened to a bare
+    // `includes('-')`, this would come back negative.
+    const csv = ['Date,Description,Amount', '2026-09-15,Row,"12-34.56"'].join('\n');
 
     const result = parseCSV(csv);
 
     expect(result.rows?.[0].amount).toBe(123456);
+  });
+});
+
+describe('parseCSV — brackets on either side of the currency symbol', () => {
+  it.each([
+    ['brackets outside the symbol', '"R (50.00)"', -5000],
+    ['brackets inside the symbol', '"(R 50.00)"', -5000],
+    ['brackets, no symbol', '"(50.00)"', -5000],
+    ['brackets outside, with thousands', '"R (1 234,56)"', -123456],
+  ])('reads %s as negative', (_label, amountField, expected) => {
+    const csv = ['Date,Description,Amount', `2026-09-15,Row,${amountField}`].join('\n');
+
+    const result = parseCSV(csv);
+
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(expected);
   });
 });

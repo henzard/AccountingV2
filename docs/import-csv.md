@@ -95,7 +95,9 @@ The sign is read wherever the bank puts it:
 | `(R 1 234,56)` | −123456  |
 
 **Quote any field containing a decimal comma.** `1 234,56` unquoted is two CSV
-fields, not one, and the row will be rejected for having too few columns:
+fields, not one — and it is not reliably rejected. With a three-column header
+the extra field still satisfies the minimum-column check, so `1 234,56` is read
+as `1 234`: R1,234.00 imported in place of R1,234.56, with no error raised.
 
 ```csv
 Date,Description,Amount
