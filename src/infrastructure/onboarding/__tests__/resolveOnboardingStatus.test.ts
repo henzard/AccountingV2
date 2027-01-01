@@ -4,12 +4,24 @@
  * The regression this guards: the completion marker was a device-local
  * AsyncStorage flag, so reinstalling or signing in on a second phone sent a
  * fully set-up household back through the onboarding wizard.
+ *
+ * The remote query's filters are asserted, not just its result: a resolver that
+ * asked about the WRONG household would otherwise pass every test here while
+ * letting a brand-new household skip onboarding because some other household
+ * has envelopes. The local query's filters get the same treatment against a
+ * real SQLite engine in tests/realsql/onboardingStatusScope.test.ts, which is
+ * the only place a drizzle `where` can be checked rather than taken on trust.
  */
 
 const mockIsOnboardingComplete = jest.fn();
 const mockMarkOnboardingComplete = jest.fn();
 const mockLocalLimit = jest.fn();
-const mockRemoteLimit = jest.fn();
+const mockRemoteResult = jest.fn();
+
+/** Every filter the remote query applied, in order. */
+let mockRemoteFilters: Array<[string, unknown]> = [];
+let mockRemoteTable: string | null = null;
+let mockRemoteSignal: AbortSignal | null = null;
 
 jest.mock('../../storage/onboardingFlag', () => ({
   isOnboardingComplete: (...a: unknown[]) => mockIsOnboardingComplete(...a),
@@ -28,17 +40,34 @@ jest.mock('../../../data/local/db', () => ({
 
 jest.mock('../../../data/remote/supabaseClient', () => ({
   supabase: {
-    from: () => ({
-      select: () => ({
-        eq: () => ({
-          is: () => ({ limit: (...a: unknown[]) => mockRemoteLimit(...a) }),
-        }),
-      }),
-    }),
+    from: (table: string) => {
+      mockRemoteTable = table;
+      const builder: Record<string, unknown> = {};
+      Object.assign(builder, {
+        select: () => builder,
+        eq: (column: string, value: unknown) => {
+          mockRemoteFilters.push([column, value]);
+          return builder;
+        },
+        is: (column: string, value: unknown) => {
+          mockRemoteFilters.push([column, value]);
+          return builder;
+        },
+        limit: () => builder,
+        abortSignal: (signal: AbortSignal) => {
+          mockRemoteSignal = signal;
+          return mockRemoteResult();
+        },
+      });
+      return builder;
+    },
   },
 }));
 
-import { resolveOnboardingStatus } from '../resolveOnboardingStatus';
+import {
+  REMOTE_ENVELOPE_CHECK_TIMEOUT_MS,
+  resolveOnboardingStatus,
+} from '../resolveOnboardingStatus';
 
 const USER = 'user-1';
 const HH = 'hh-1';
@@ -46,10 +75,13 @@ const HH = 'hh-1';
 describe('resolveOnboardingStatus', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRemoteFilters = [];
+    mockRemoteTable = null;
+    mockRemoteSignal = null;
     mockIsOnboardingComplete.mockResolvedValue(false);
     mockMarkOnboardingComplete.mockResolvedValue(undefined);
     mockLocalLimit.mockResolvedValue([]);
-    mockRemoteLimit.mockResolvedValue({ data: [], error: null });
+    mockRemoteResult.mockResolvedValue({ data: [], error: null });
   });
 
   it('honours the device flag without touching local or remote data', async () => {
@@ -57,7 +89,7 @@ describe('resolveOnboardingStatus', () => {
 
     await expect(resolveOnboardingStatus(USER, HH)).resolves.toBe(true);
     expect(mockLocalLimit).not.toHaveBeenCalled();
-    expect(mockRemoteLimit).not.toHaveBeenCalled();
+    expect(mockRemoteResult).not.toHaveBeenCalled();
   });
 
   it('treats synced local envelopes as proof of setup when the flag is gone', async () => {
@@ -65,16 +97,26 @@ describe('resolveOnboardingStatus', () => {
 
     await expect(resolveOnboardingStatus(USER, HH)).resolves.toBe(true);
     // Local data answered it — no network round-trip needed.
-    expect(mockRemoteLimit).not.toHaveBeenCalled();
+    expect(mockRemoteResult).not.toHaveBeenCalled();
     expect(mockMarkOnboardingComplete).toHaveBeenCalledWith(USER, HH);
   });
 
   it('falls back to the server on a fresh install where sync has not landed', async () => {
-    mockRemoteLimit.mockResolvedValue({ data: [{ id: 'env-1' }], error: null });
+    mockRemoteResult.mockResolvedValue({ data: [{ id: 'env-1' }], error: null });
 
     await expect(resolveOnboardingStatus(USER, HH)).resolves.toBe(true);
     expect(mockLocalLimit).toHaveBeenCalled();
     expect(mockMarkOnboardingComplete).toHaveBeenCalledWith(USER, HH);
+  });
+
+  it('asks the server about THIS household only, and only live envelopes', async () => {
+    await resolveOnboardingStatus(USER, HH);
+
+    expect(mockRemoteTable).toBe('envelopes');
+    expect(mockRemoteFilters).toEqual([
+      ['household_id', HH],
+      ['deleted_at', null],
+    ]);
   });
 
   it('runs onboarding for a genuinely new household with no envelopes anywhere', async () => {
@@ -83,21 +125,43 @@ describe('resolveOnboardingStatus', () => {
   });
 
   it('does not skip onboarding when the server errors and nothing is local', async () => {
-    mockRemoteLimit.mockResolvedValue({ data: null, error: { message: 'offline' } });
+    mockRemoteResult.mockResolvedValue({ data: null, error: { message: 'offline' } });
 
     await expect(resolveOnboardingStatus(USER, HH)).resolves.toBe(false);
   });
 
+  // RootNavigator shows LoadingSplash while this resolver is pending and the
+  // Supabase client has no request timeout, so an unbounded wait here is an
+  // app that never leaves the splash screen.
+  it('gives up on a stalled server check instead of hanging forever', async () => {
+    mockRemoteResult.mockReturnValue(new Promise(() => {}));
+    jest.useFakeTimers();
+    try {
+      const pending = resolveOnboardingStatus(USER, HH);
+      await jest.advanceTimersByTimeAsync(REMOTE_ENVELOPE_CHECK_TIMEOUT_MS);
+
+      await expect(pending).resolves.toBe(false);
+      expect(mockRemoteSignal?.aborted).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not abort the request when the server answers in time', async () => {
+    await resolveOnboardingStatus(USER, HH);
+    expect(mockRemoteSignal?.aborted).toBe(false);
+  });
+
   it('still resolves from server data when AsyncStorage throws', async () => {
     mockIsOnboardingComplete.mockRejectedValue(new Error('storage unavailable'));
-    mockRemoteLimit.mockResolvedValue({ data: [{ id: 'env-1' }], error: null });
+    mockRemoteResult.mockResolvedValue({ data: [{ id: 'env-1' }], error: null });
 
     await expect(resolveOnboardingStatus(USER, HH)).resolves.toBe(true);
   });
 
   it('still resolves from server data when the local DB throws', async () => {
     mockLocalLimit.mockRejectedValue(new Error('no such table: envelopes'));
-    mockRemoteLimit.mockResolvedValue({ data: [{ id: 'env-1' }], error: null });
+    mockRemoteResult.mockResolvedValue({ data: [{ id: 'env-1' }], error: null });
 
     await expect(resolveOnboardingStatus(USER, HH)).resolves.toBe(true);
   });

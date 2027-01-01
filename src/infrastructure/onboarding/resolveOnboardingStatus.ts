@@ -28,31 +28,61 @@
  * install that got this far can normally reach Supabase.
  */
 
-import { and, eq, isNull } from 'drizzle-orm';
+import type { EnvelopeBalanceDb } from '../../data/local/balances/EnvelopeBalanceQuery';
 import { db } from '../../data/local/db';
-import { envelopes } from '../../data/local/schema';
 import { supabase } from '../../data/remote/supabaseClient';
+import { householdHasLocalEnvelopes } from './householdHasLocalEnvelopes';
+import { logger } from '../logging/Logger';
 import { isOnboardingComplete, markOnboardingComplete } from '../storage/onboardingFlag';
 
-async function hasLocalEnvelopes(householdId: string): Promise<boolean> {
-  const rows = await db
-    .select({ id: envelopes.id })
-    .from(envelopes)
-    .where(and(eq(envelopes.householdId, householdId), isNull(envelopes.deletedAt)))
-    .limit(1);
-  return rows.length > 0;
-}
+/**
+ * How long the server check may take before the answer is treated as unknown.
+ *
+ * RootNavigator renders LoadingSplash while this resolver is pending, and the
+ * Supabase client sets no request timeout, so without a deadline a stalled
+ * request (captive portal, dead cell data, half-open socket) leaves the app on
+ * the splash screen for as long as the platform keeps the socket open — which
+ * can be minutes. A user who cannot reach the server should get the wizard,
+ * not an indefinite spinner.
+ */
+export const REMOTE_ENVELOPE_CHECK_TIMEOUT_MS = 8_000;
 
-/** `null` when the check could not be made (offline, RLS error, ...). */
+/** `null` when the check could not be made (offline, timed out, RLS error, ...). */
 async function hasRemoteEnvelopes(householdId: string): Promise<boolean | null> {
-  const { data, error } = await supabase
-    .from('envelopes')
-    .select('id')
-    .eq('household_id', householdId)
-    .is('deleted_at', null)
-    .limit(1);
-  if (error) return null;
-  return (data?.length ?? 0) > 0;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  // The race is belt-and-braces: abortSignal releases the socket, but aborting
+  // is best-effort across platforms, so the deadline also settles the promise
+  // itself. Either way the UI moves on.
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, REMOTE_ENVELOPE_CHECK_TIMEOUT_MS);
+  });
+
+  try {
+    const result = await Promise.race([
+      supabase
+        .from('envelopes')
+        .select('id')
+        .eq('household_id', householdId)
+        .is('deleted_at', null)
+        .limit(1)
+        .abortSignal(controller.signal),
+      deadline,
+    ]);
+
+    if (!result) {
+      logger.warn('[onboarding] remote envelope check timed out; treating as unknown');
+      return null;
+    }
+    if (result.error) return null;
+    return (result.data?.length ?? 0) > 0;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export async function resolveOnboardingStatus(
@@ -67,7 +97,7 @@ export async function resolveOnboardingStatus(
 
   let alreadySetUp = false;
   try {
-    alreadySetUp = await hasLocalEnvelopes(householdId);
+    alreadySetUp = await householdHasLocalEnvelopes(db as EnvelopeBalanceDb, householdId);
   } catch {
     // Local DB not ready (first launch, migration in flight) — try the server.
   }
@@ -83,8 +113,17 @@ export async function resolveOnboardingStatus(
   }
 
   if (alreadySetUp) {
-    // Non-fatal: the in-memory result still routes this launch correctly.
-    await markOnboardingComplete(userId, householdId).catch(() => {});
+    // Non-fatal: the in-memory result still routes this launch correctly, so
+    // the only cost is that the next cold start repeats the lookup. Logged
+    // rather than swallowed so that repetition is explicable.
+    await markOnboardingComplete(userId, householdId).catch((error: unknown) => {
+      logger.warn(
+        '[onboarding] could not persist the completion flag; next launch will re-resolve',
+        {
+          reason: error instanceof Error ? error.message : String(error),
+        },
+      );
+    });
     return true;
   }
 
