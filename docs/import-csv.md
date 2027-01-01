@@ -91,7 +91,13 @@ are rejected as row errors rather than stored as written.
 Currency symbols (`R`, `$`, `£`, `€`, `¥`, `₹`) are stripped. Decimal and
 thousands separators are auto-detected, so both `1,234.56` and `1 234,56` parse.
 An explicitly passed `decimalSeparator` or `thousandsSeparator` is never
-overridden by detection.
+overridden by detection. When you pass one and leave the other on `auto`, the
+other is taken as its complement — a comma decimal implies period grouping, and
+a period decimal implies comma grouping. So `1.234` with
+`decimalSeparator: ','` is R1,234.00, not R1.23.
+
+An amount with a leading `+` (`+12.50`) is read as written; the sign is not
+part of the number.
 
 An amount with trailing text (`12.50oops`) is a row error. It used to parse as
 R1,250.00 — `parseFloat` kept the leading digits, and the trailing text also
@@ -123,6 +129,11 @@ A newline inside a quoted field is part of that field, so a multi-line
 description survives intact. Blank lines are skipped, and reported line numbers
 refer to the original file, counting the lines a quoted field spans. `CRLF`
 endings are handled.
+
+A quote that is opened and never closed rejects the whole file. It used to be
+flushed like any other record, which absorbed every following line into the open
+field: a file of twenty transactions returned one row, reported success, and
+lost the other nineteen inside its payee.
 
 ### Columns
 

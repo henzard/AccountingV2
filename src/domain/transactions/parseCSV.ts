@@ -44,7 +44,16 @@ export interface ParseCSVResult {
  * - Validation and error reporting
  */
 export function parseCSV(csvContent: string, options: ParseCSVOptions = {}): ParseCSVResult {
-  const records = splitRecords(csvContent);
+  const { records, unterminated } = splitRecords(csvContent);
+
+  if (unterminated) {
+    return {
+      success: false,
+      errors: [
+        'Unterminated quoted field: a quote was opened and never closed, so the rest of the file was read as part of it. Check for a stray " character.',
+      ],
+    };
+  }
 
   if (records.length < 2) {
     return { success: false, errors: ['CSV must have at least a header row and one data row'] };
@@ -135,7 +144,10 @@ export function parseCSV(csvContent: string, options: ParseCSVOptions = {}): Par
  * dropped, but their offsets are kept so reported line numbers still point at
  * the right line of the original file.
  */
-function splitRecords(csvContent: string): Array<{ text: string; line: number }> {
+function splitRecords(csvContent: string): {
+  records: Array<{ text: string; line: number }>;
+  unterminated: boolean;
+} {
   const normalized = csvContent.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const records: Array<{ text: string; line: number }> = [];
 
@@ -175,7 +187,11 @@ function splitRecords(csvContent: string): Array<{ text: string; line: number }>
   }
 
   flush();
-  return records;
+  // A quote that is opened and never closed used to be flushed like any other
+  // record: every following line was absorbed into the open field, so a file of
+  // twenty transactions returned ONE row with success: true and the other
+  // nineteen inside its payee. Silent data loss is worse than a rejected file.
+  return { records, unterminated: inQuotes };
 }
 
 function parseCSVLine(line: string): string[] {
@@ -311,7 +327,12 @@ function parseAmount(
   // Now remove the sign characters, then any currency symbol the brackets were
   // hiding. Inner spaces survive: "1 234,56" still needs them for
   // thousands-separator detection below.
-  cleaned = bare.replace(/[()-]/g, '');
+  // A leading '+' is a sign too. Sign removal stripped '(', ')' and '-' but not
+  // '+', so "+12.50" reached the whole-token check below with the sign still
+  // attached, failed it, and came back as "Invalid amount" -- a credit row the
+  // statement wrote explicitly as positive, skipped. Strip it here rather than
+  // widening the check, so the check stays strict about everything else.
+  cleaned = bare.replace(/[()-]/g, '').replace(/^\+/, '');
   cleaned = cleaned
     .replace(/^[R$£€¥₹\s]+/, '')
     .replace(/[R$£€¥₹\s]+$/, '')
@@ -392,12 +413,24 @@ function parseAmount(
   if (explicitDecimal !== null) decimalSep = explicitDecimal;
   if (explicitThousands !== null) thousandsSep = explicitThousands;
 
-  // One character cannot be both. When an explicit decimal collides with an
-  // inferred grouping character, the explicit one stands and grouping is
-  // dropped rather than eating the decimal.
+  // One character cannot be both. Dropping grouping on a collision was wrong:
+  // "1.234" with { decimalSeparator: ',' } inferred '.' decimal and ',' grouping,
+  // the explicit ',' then collided with the inferred grouping, grouping went to
+  // '' -- so the '.' was never stripped and R1,234.00 imported as R1.23. A
+  // thousandfold under-read, reported as success, on the very option meant to
+  // prevent it. When one separator is explicit and the other was only inferred,
+  // the inferred one becomes the explicit one's complement: a comma decimal
+  // means period grouping, and a period decimal means comma grouping.
   if (decimalSep === thousandsSep) {
-    thousandsSep = explicitThousands !== null && explicitDecimal === null ? thousandsSep : '';
-    if (thousandsSep === decimalSep) thousandsSep = '';
+    if (explicitDecimal !== null && explicitThousands === null) {
+      thousandsSep = explicitDecimal === ',' ? '.' : ',';
+    } else if (explicitThousands !== null && explicitDecimal === null) {
+      decimalSep = explicitThousands === '.' ? ',' : '.';
+    } else {
+      // Both explicit and identical: the caller contradicted itself. Keep the
+      // decimal, which is the one that changes the value, and drop grouping.
+      thousandsSep = '';
+    }
   }
 
   // Now clean up: remove thousands separator, keep decimal

@@ -162,3 +162,126 @@ describe('parseCSV — record boundaries', () => {
     expect(result.rows?.[0].amount).toBe(-1250);
   });
 });
+
+describe('parseCSV — a leading plus is a sign, not part of the number', () => {
+  // The whole-token validation added for "12.50oops" rejected "+12.50" as well,
+  // because sign cleanup stripped '(', ')' and '-' but never '+'. Statements
+  // that write credits with an explicit plus lost every one of those rows to
+  // "Invalid amount".
+  it('reads +12.50 as a positive amount', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Salary,+12.50');
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(1250);
+  });
+
+  it('reads a plus with a currency symbol and grouping', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Salary,"+R 1 234,56"');
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(123456);
+  });
+
+  it('still rejects a plus with trailing text', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Salary,+12.50oops');
+    expect(result.success).toBe(false);
+    expect(result.errors?.[0]).toContain('Invalid amount');
+  });
+
+  it('still rejects a bare plus', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Salary,+');
+    expect(result.success).toBe(false);
+  });
+});
+
+describe('parseCSV — an explicit separator implies its complement', () => {
+  // "1.234" with an explicit comma decimal inferred '.' decimal and ',' grouping;
+  // the explicit comma then collided with the inferred grouping, grouping was
+  // dropped, and the '.' was never stripped: R1,234.00 became R1.23.
+  it('reads 1.234 with an explicit comma decimal as 1234', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Shop,1.234', {
+      decimalSeparator: ',',
+    });
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(123400);
+  });
+
+  it('reads 12.345 with an explicit comma decimal as 12345', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Shop,12.345', {
+      decimalSeparator: ',',
+    });
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(1234500);
+  });
+
+  it('honours an explicit period thousands separator', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Shop,1.234', {
+      thousandsSeparator: '.',
+    });
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(123400);
+  });
+
+  it('still reads a genuine comma decimal', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Shop,"12,5"', {
+      decimalSeparator: ',',
+    });
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(1250);
+  });
+
+  it('still reads European grouping with an explicit comma decimal', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Shop,"1.234,56"', {
+      decimalSeparator: ',',
+    });
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(123456);
+  });
+
+  it('leaves space grouping alone, which does not collide', () => {
+    const result = parseCSV('date,description,amount\n2026-09-15,Shop,"1 234,56"', {
+      decimalSeparator: ',',
+    });
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].amount).toBe(123456);
+  });
+});
+
+describe('parseCSV — an unterminated quote rejects the file', () => {
+  // The EOF flush accepted a record with the quote still open, so every line
+  // after it was absorbed into that field and vanished, with success: true.
+  it('rejects a file whose quote is never closed', () => {
+    const csv =
+      'date,description,amount,payee\n' +
+      '2026-09-15,A,-12.50,"Shop\n' +
+      '2026-09-16,B,-20.00,Other\n';
+    const result = parseCSV(csv);
+    expect(result.success).toBe(false);
+    expect(result.errors?.[0]).toContain('Unterminated quoted field');
+  });
+
+  it('does not silently drop the later rows', () => {
+    const csv =
+      'date,description,amount,payee\n' +
+      '2026-09-15,A,-12.50,"Shop\n' +
+      '2026-09-16,B,-20.00,Other\n';
+    const result = parseCSV(csv);
+    expect(result.rows).toBeUndefined();
+  });
+
+  it('still accepts a properly closed multi-line field', () => {
+    const csv =
+      'date,description,amount,payee\n' +
+      '2026-09-15,A,-12.50,"Shop\nBranch"\n' +
+      '2026-09-16,B,-20.00,Other\n';
+    const result = parseCSV(csv);
+    expect(result.success).toBe(true);
+    expect(result.rows).toHaveLength(2);
+    expect(result.rows?.[0].payee).toBe('Shop\nBranch');
+  });
+
+  it('still accepts an escaped quote inside a field', () => {
+    const csv = 'date,description,amount,payee\n2026-09-15,A,-12.50,"The ""Big"" Shop"\n';
+    const result = parseCSV(csv);
+    expect(result.success).toBe(true);
+    expect(result.rows?.[0].payee).toBe('The "Big" Shop');
+  });
+});
