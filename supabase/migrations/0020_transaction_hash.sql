@@ -1,0 +1,28 @@
+-- ============================================================================
+-- 0020_transaction_hash.sql
+--
+-- Server half of the CSV bank-statement import (local migration
+-- 0017_transaction_hash.sql). Without it the feature saves locally and NEVER
+-- SYNCS, silently.
+--
+-- Why: ImportCSVUseCase.insertTransaction builds its row with
+-- `transaction_hash` and writes through `resolveSyncedRepo(...)`, so the hash
+-- travels in the oplog op's payload. private.apply_one_op derives its per-table
+-- payload allowlist from the target table's REAL columns
+-- (0001_baseline.sql:966-1002) and rejects an op carrying any key outside it —
+-- so every imported transaction's op would come back `forbidden_column`. Not
+-- the field being dropped: the WHOLE op rejected, the row never reaching the
+-- server or any other device, while the local database shows it as imported.
+--
+-- The column is only ever read locally (the import's duplicate lookup runs
+-- against local SQLite), so nothing server-side needs it. It exists here so the
+-- payload is legal and the row converges.
+--
+-- Nullable with no backfill, matching the local migration: a transaction that
+-- predates CSV import has no statement row to hash.
+--
+-- No index: the server never queries by hash. The local side indexes
+-- (household_id, transaction_hash) because that is where the lookup happens.
+-- ============================================================================
+
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS transaction_hash text;
