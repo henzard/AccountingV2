@@ -1,6 +1,6 @@
 // deno-lint-ignore-file no-explicit-any
 import { createClient } from 'jsr:@supabase/supabase-js@2.103.0';
-import { mintUserJwt, sha256Hex } from './jwt.ts';
+import { sha256Hex } from './jwt.ts';
 
 /**
  * mcp — a remote Model Context Protocol server for this household's budget.
@@ -12,19 +12,30 @@ import { mintUserJwt, sha256Hex } from './jwt.ts';
  * ── Why an API key, and why the phone mints it ──────────────────────────────
  * An HTTP client cannot run Supabase email/password auth. The phone, which IS
  * signed in, generates a 256-bit key, stores only its SHA-256 in
- * public.mcp_api_keys (migration 0020), and shows the plaintext once for the
+ * public.mcp_api_keys (migration 0021), and shows the plaintext once for the
  * user to paste into their MCP client. Revocation is one UPDATE from the
  * phone. Nothing here can mint a key: this endpoint only verifies one.
  *
- * ── Why it then acts as the user, not as service_role ───────────────────────
+ * ── Why writes go through public.mcp_sync_push ──────────────────────────────
  * public.sync_push authorizes each op with
- * private.is_household_member(auth.uid()). A service-role caller has
- * auth.uid() = NULL, so every op would be rejected — the write path simply
- * does not exist for service_role. So the key lookup uses the service-role
- * client (only it can read key_hash), and everything after that runs under a
- * 5-minute JWT with sub = the key's user_id. Reads go through that user's RLS
- * policies; writes go through sync_push's own membership check. Scoping is
- * structural rather than a filter this file could forget.
+ * private.is_household_member(auth.uid()), and a service-role caller has
+ * auth.uid() = NULL, so every op would be rejected — the write path simply does
+ * not exist for service_role.
+ *
+ * This file used to solve that by signing its own HS256 token with the
+ * project's JWT secret. That works only while the project keeps a symmetric
+ * secret: when Supabase rotates it to asymmetric signing keys, every write here
+ * fails and the failure looks like a permissions bug. So the claims are now set
+ * inside public.mcp_sync_push instead. It takes the key's SHA-256 digest,
+ * resolves the user and household from it, refuses any op naming a different
+ * household, and then calls public.sync_push — so authorisation still runs
+ * through sync_push's own membership check, there is no signing secret anywhere
+ * in the path, and no secret to configure.
+ *
+ * READS, by contrast, run on the service-role client and are NOT protected by
+ * RLS: every query must filter on identity.householdId itself. That is the one
+ * thing a change here could quietly break, so the test 'every read is scoped to
+ * the key's household' exists to catch it.
  *
  * ── Why writes go through sync_push and never straight to the tables ────────
  * This app is offline-first: phones converge by draining public.oplog via
@@ -36,27 +47,17 @@ import { mintUserJwt, sha256Hex } from './jwt.ts';
  *
  * ── Deployment ─────────────────────────────────────────────────────────────
  *   supabase functions deploy mcp --no-verify-jwt
- *   supabase secrets set MCP_JWT_SECRET=<project JWT secret>
  *
  * --no-verify-jwt is required and is NOT a weakening: the platform's own gate
  * only understands Supabase user JWTs, and MCP clients present an API key.
  * This file rejects every unauthenticated request itself (401 + the
- * WWW-Authenticate header the MCP spec expects).
- *
- * MCP_JWT_SECRET must be the project's JWT secret, or the minted token will
- * not verify and every call fails closed with a 503. It is deliberately read
- * from its own name rather than assuming SUPABASE_JWT_SECRET is injected.
+ * WWW-Authenticate header the MCP spec expects). There is no secret to set.
  */
 
 export type HandleDeps = {
   // `any` for client types so the generic Supabase client works without
   // generated DB types — matches delete-account / extract-slip.
   createAdminClient: () => any;
-  createUserClient: (jwt: string) => any;
-  /** Project JWT secret; null when unconfigured, which fails closed. */
-  jwtSecret: string | null;
-  /** `iss` for minted tokens. */
-  issuer: string;
   now: () => Date;
   /** op_id/row_id generator (must be a UUID — the oplog casts it). */
   newId: () => string;
@@ -111,6 +112,11 @@ export interface KeyIdentity {
   keyId: string;
   userId: string;
   householdId: string;
+  /**
+   * The key's SHA-256 digest. public.mcp_sync_push authorises a write by this
+   * digest, so the identity must carry it; the plaintext is never retained.
+   */
+  keyHash: string;
 }
 
 function bearerToken(req: Request): string | null {
@@ -129,11 +135,12 @@ function bearerToken(req: Request): string | null {
 export async function resolveKey(deps: HandleDeps, token: string): Promise<KeyIdentity | null> {
   if (!token.startsWith(KEY_PREFIX)) return null;
 
+  const keyHash = await sha256Hex(token);
   const admin = deps.createAdminClient();
   const { data, error } = await admin
     .from('mcp_api_keys')
     .select('id, user_id, household_id, revoked_at')
-    .eq('key_hash', await sha256Hex(token))
+    .eq('key_hash', keyHash)
     .maybeSingle();
 
   // A lookup that FAILED is not the same as a key that is invalid: answering
@@ -151,7 +158,7 @@ export async function resolveKey(deps: HandleDeps, token: string): Promise<KeyId
     // Non-fatal by design.
   }
 
-  return { keyId: data.id, userId: data.user_id, householdId: data.household_id };
+  return { keyId: data.id, userId: data.user_id, householdId: data.household_id, keyHash };
 }
 
 // ---------------------------------------------------------------------------
@@ -198,9 +205,23 @@ function buildOp(
   };
 }
 
-/** Push ops and surface any rejection verbatim — silent partial writes are worse than an error. */
-async function pushOps(userClient: any, ops: WireOp[]): Promise<void> {
-  const { data, error } = await userClient.rpc('sync_push', { p_ops: ops });
+/**
+ * Push ops and surface any rejection verbatim — silent partial writes are worse
+ * than an error.
+ *
+ * public.mcp_sync_push resolves the user from the key digest, sets
+ * request.jwt.claims to that user, and calls public.sync_push, so authorisation
+ * still runs through sync_push's own private.is_household_member(auth.uid())
+ * check. Going through it rather than minting a JWT here means no signing
+ * secret is in the path at all, and nothing breaks when the project rotates to
+ * asymmetric JWT signing keys. It additionally refuses any op naming a
+ * household other than the key's own.
+ */
+async function pushOps(db: any, identity: KeyIdentity, ops: WireOp[]): Promise<void> {
+  const { data, error } = await db.rpc('mcp_sync_push', {
+    p_key_hash: identity.keyHash,
+    p_ops: ops,
+  });
   if (error) throw new Error(`sync_push failed: ${errorMessage(error)}`);
 
   const rejected = (data ?? []).filter((result: any) => result?.status !== 'applied');
@@ -220,7 +241,12 @@ async function pushOps(userClient: any, ops: WireOp[]): Promise<void> {
 interface ToolContext {
   deps: HandleDeps;
   identity: KeyIdentity;
-  userClient: any;
+  /**
+   * Service-role client. Reads are NOT protected by RLS here: every query must
+   * filter on ctx.identity.householdId itself. The test 'every read is scoped
+   * to the key's household' is what holds that line.
+   */
+  db: any;
 }
 
 interface ToolDefinition {
@@ -251,7 +277,7 @@ function isoDate(date: Date): string {
 }
 
 async function selectEnvelopes(ctx: ToolContext): Promise<any[]> {
-  const { data, error } = await ctx.userClient
+  const { data, error } = await ctx.db
     .from('envelopes')
     .select(
       'id, name, allocated_cents, envelope_type, period_start, is_archived, target_amount_cents, target_date',
@@ -308,7 +334,7 @@ const TOOLS: Record<string, ToolDefinition> = {
 
       const scoped = envelopes.filter((envelope) => inScope(envelope, periodStart));
 
-      const { data: transactions, error } = await ctx.userClient
+      const { data: transactions, error } = await ctx.db
         .from('transactions')
         .select('envelope_id, amount_cents')
         .eq('household_id', ctx.identity.householdId)
@@ -360,7 +386,7 @@ const TOOLS: Record<string, ToolDefinition> = {
     },
     run: async (args, ctx) => {
       const limit = Math.min(Math.max(Number(args.limit) || 50, 1), 200);
-      let query = ctx.userClient
+      let query = ctx.db
         .from('transactions')
         .select(
           'id, envelope_id, amount_cents, payee, description, transaction_date, is_business_expense, slip_id',
@@ -401,7 +427,7 @@ const TOOLS: Record<string, ToolDefinition> = {
       'List the household debts with balances in cents, smallest balance first (debt-snowball order).',
     inputSchema: { type: 'object', properties: {} },
     run: async (_args, ctx) => {
-      const { data, error } = await ctx.userClient
+      const { data, error } = await ctx.db
         .from('debts')
         .select('*')
         .eq('household_id', ctx.identity.householdId)
@@ -418,17 +444,17 @@ const TOOLS: Record<string, ToolDefinition> = {
     inputSchema: { type: 'object', properties: {} },
     run: async (_args, ctx) => {
       const [household, babySteps, score] = await Promise.all([
-        ctx.userClient
+        ctx.db
           .from('households')
           .select('id, name, payday_day, user_level')
           .eq('id', ctx.identity.householdId)
           .maybeSingle(),
-        ctx.userClient
+        ctx.db
           .from('baby_steps')
           .select('*')
           .eq('household_id', ctx.identity.householdId)
           .is('deleted_at', null),
-        ctx.userClient
+        ctx.db
           .from('score_history')
           .select('*')
           .eq('household_id', ctx.identity.householdId)
@@ -493,7 +519,7 @@ const TOOLS: Record<string, ToolDefinition> = {
         updated_at: nowIso,
       });
 
-      await pushOps(ctx.userClient, [op]);
+      await pushOps(ctx.db, ctx.identity, [op]);
       return { transactionId: rowId, envelopeId, amountCents, envelopeName: envelope.name };
     },
   },
@@ -549,7 +575,7 @@ const TOOLS: Record<string, ToolDefinition> = {
         updated_at: nowIso,
       });
 
-      await pushOps(ctx.userClient, [op]);
+      await pushOps(ctx.db, ctx.identity, [op]);
       return { envelopeId: rowId, name, envelopeType, periodStart, allocatedCents };
     },
   },
@@ -586,7 +612,7 @@ async function dispatch(
   request: JsonRpcRequest,
   identity: KeyIdentity,
   deps: HandleDeps,
-  userClient: any,
+  db: any,
 ): Promise<unknown | null> {
   const id = request.id ?? null;
   const method = request.method ?? '';
@@ -618,7 +644,7 @@ async function dispatch(
         const output = await tool.run(request.params?.arguments ?? {}, {
           deps,
           identity,
-          userClient,
+          db,
         });
         return rpcResult(id, {
           // Text content, because not every MCP client reads structuredContent.
@@ -667,14 +693,6 @@ export async function handle(req: Request, deps: HandleDeps): Promise<Response> 
     return jsonResponse(401, { error: 'invalid_api_key' }, { 'WWW-Authenticate': 'Bearer' });
   }
 
-  if (!deps.jwtSecret) {
-    // Fail closed. The alternative — falling back to service_role — would drop
-    // the RLS scoping this design rests on, and sync_push would reject every
-    // write anyway.
-    console.error('mcp MCP_JWT_SECRET is not configured');
-    return jsonResponse(503, { error: 'server_not_configured' });
-  }
-
   let body: unknown;
   try {
     body = await req.json();
@@ -682,9 +700,10 @@ export async function handle(req: Request, deps: HandleDeps): Promise<Response> 
     return jsonResponse(400, rpcError(null, -32700, 'Parse error'));
   }
 
-  const userClient = deps.createUserClient(
-    await mintUserJwt({ userId: identity.userId, secret: deps.jwtSecret, issuer: deps.issuer }),
-  );
+  // Service-role client. Every read below filters on identity.householdId
+  // itself, and every write goes through public.mcp_sync_push, which re-derives
+  // the user from the key digest and runs sync_push's own membership check.
+  const db = deps.createAdminClient();
 
   const requests: JsonRpcRequest[] = Array.isArray(body) ? body : [body as JsonRpcRequest];
   if (
@@ -697,7 +716,7 @@ export async function handle(req: Request, deps: HandleDeps): Promise<Response> 
   const responses: unknown[] = [];
   for (const request of requests) {
     try {
-      const response = await dispatch(request, identity, deps, userClient);
+      const response = await dispatch(request, identity, deps, db);
       if (response !== null) responses.push(response);
     } catch (error) {
       console.error('mcp dispatch failed', errorMessage(error));
@@ -713,18 +732,10 @@ export async function handle(req: Request, deps: HandleDeps): Promise<Response> 
 
 function defaultDeps(): HandleDeps {
   const url = Deno.env.get('SUPABASE_URL') ?? '';
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 
   return {
     createAdminClient: () => createClient(url, serviceKey, { auth: { persistSession: false } }),
-    createUserClient: (jwt: string) =>
-      createClient(url, anonKey, {
-        auth: { persistSession: false },
-        global: { headers: { Authorization: `Bearer ${jwt}` } },
-      }),
-    jwtSecret: Deno.env.get('MCP_JWT_SECRET') ?? null,
-    issuer: `${url}/auth/v1`,
     now: () => new Date(),
     newId: () => crypto.randomUUID(),
   };

@@ -17,12 +17,10 @@ type CallLog = {
   filters: Array<{ table: string; column: string; value: unknown }>;
   updates: Array<{ table: string; values: Record<string, unknown> }>;
   rpcs: Array<{ fn: string; params: Record<string, any> }>;
-  /** JWTs handed to createUserClient. */
-  mintedJwts: string[];
 };
 
 function emptyLog(): CallLog {
-  return { filters: [], updates: [], rpcs: [], mintedJwts: [] };
+  return { filters: [], updates: [], rpcs: [] };
 }
 
 /** A chainable, awaitable PostgREST-ish builder that resolves to `result`. */
@@ -89,7 +87,6 @@ function makeClient(log: CallLog, options: ClientOptions = {}): any {
 interface DepsOptions {
   keyRow?: Record<string, unknown> | null;
   keyError?: unknown;
-  jwtSecret?: string | null;
   userTables?: Record<string, unknown>;
   rpcResult?: (params: Record<string, any>) => unknown;
 }
@@ -98,32 +95,35 @@ async function makeDeps(
   options: DepsOptions = {},
 ): Promise<{ deps: HandleDeps; adminLog: CallLog; userLog: CallLog }> {
   const adminLog = emptyLog();
-  const userLog = emptyLog();
+  const userLog = adminLog;
 
   const keyRow =
     options.keyRow === undefined
       ? { id: KEY_ID, user_id: USER_ID, household_id: HOUSEHOLD_ID, revoked_at: null }
       : options.keyRow;
 
+  // There is one client now: the function authenticates the key and runs every
+  // tool query through the same service-role client, because writes are
+  // authorised by public.mcp_sync_push rather than by a minted JWT.
   const adminClient = makeClient(adminLog, {
-    tables: { mcp_api_keys: { data: keyRow, error: options.keyError ?? null } },
+    tables: {
+      mcp_api_keys: { data: keyRow, error: options.keyError ?? null },
+      ...(options.userTables ?? {}),
+    },
+    rpcResult: options.rpcResult,
   });
 
   let counter = 0;
   const deps: HandleDeps = {
     createAdminClient: () => adminClient,
-    createUserClient: (jwt: string) => {
-      adminLog.mintedJwts.push(jwt);
-      return makeClient(userLog, { tables: options.userTables, rpcResult: options.rpcResult });
-    },
-    jwtSecret: options.jwtSecret === undefined ? 'test-secret' : options.jwtSecret,
-    issuer: 'https://example.supabase.co/auth/v1',
     now: () => NOW,
     newId: () => `generated-id-${++counter}`,
   };
 
   // Keep the signature async so tests read uniformly even though nothing awaits.
   await Promise.resolve();
+  // userLog is the same log: kept as a name so each test still reads as
+  // "what did the tool do", distinct from "what did the key lookup do".
   return { deps, adminLog, userLog };
 }
 
@@ -137,11 +137,6 @@ function rpcRequest(
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${KEY}` },
     body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
   });
-}
-
-function decodeJwtPayload(token: string): Record<string, unknown> {
-  const segment = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-  return JSON.parse(atob(segment + '='.repeat((4 - (segment.length % 4)) % 4)));
 }
 
 /** Pull the tool payload out of a tools/call result. */
@@ -250,26 +245,25 @@ Deno.test('a key lookup failure is a 503, not a 401', async () => {
   assertEquals((await response.json()).error, 'key_lookup_failed');
 });
 
-Deno.test(
-  'a missing JWT secret fails closed rather than falling back to service_role',
-  async () => {
-    const { deps } = await makeDeps({ jwtSecret: null });
-    const response = await handle(rpcRequest('tools/list'), deps);
+Deno.test("a write is authorised by the key's own digest, never by client input", async () => {
+  // This replaces the old minted-JWT guarantee. public.mcp_sync_push resolves
+  // the user and household from this digest alone, so a caller cannot name the
+  // identity it writes as — and there is no signing secret in the path to
+  // break when the project rotates to asymmetric JWT signing keys.
+  const { deps, userLog } = await makeDeps({
+    userTables: { envelopes: ENVELOPES, transactions: { data: [], error: null } },
+  });
+  await handle(
+    rpcRequest('tools/call', {
+      name: 'log_transaction',
+      arguments: { envelopeId: 'env-food', amountCents: 1234, description: 'Coffee' },
+    }),
+    deps,
+  );
 
-    assertEquals(response.status, 503);
-    assertEquals((await response.json()).error, 'server_not_configured');
-  },
-);
-
-Deno.test('the minted JWT acts as the key owner', async () => {
-  const { deps, adminLog } = await makeDeps();
-  await handle(rpcRequest('tools/list'), deps);
-
-  assertEquals(adminLog.mintedJwts.length, 1);
-  const payload = decodeJwtPayload(adminLog.mintedJwts[0]);
-  // sub becomes auth.uid(), which is what sync_push's membership check reads.
-  assertEquals(payload.sub, USER_ID);
-  assertEquals(payload.role, 'authenticated');
+  assertEquals(userLog.rpcs.length, 1);
+  assertEquals(userLog.rpcs[0].fn, 'mcp_sync_push');
+  assertEquals(userLog.rpcs[0].params.p_key_hash, await sha256Hex(KEY));
 });
 
 Deno.test('malformed JSON is a JSON-RPC parse error', async () => {
@@ -552,8 +546,12 @@ Deno.test('log_transaction writes an oplog op through sync_push, not the table',
   );
 
   assertEquals(userLog.rpcs.length, 1);
-  assertEquals(userLog.rpcs[0].fn, 'sync_push');
-  assertEquals(userLog.updates.length, 0, 'no direct table write: phones would never see it');
+  assertEquals(userLog.rpcs[0].fn, 'mcp_sync_push');
+  assertEquals(
+    userLog.updates.filter((u) => u.table !== 'mcp_api_keys').length,
+    0,
+    'no direct table write: phones would never see it',
+  );
 
   const op = userLog.rpcs[0].params.p_ops[0];
   assertEquals(op.v, '1');

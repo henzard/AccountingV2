@@ -1,5 +1,5 @@
 -- ============================================================================
--- 0020_mcp_api_keys.sql
+-- 0021_mcp_api_keys.sql
 --
 -- Device-issued API keys for the remote MCP server (supabase/functions/mcp).
 --
