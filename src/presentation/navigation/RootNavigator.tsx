@@ -23,7 +23,7 @@ import { useAppStore } from '../stores/appStore';
 import { useNotificationStore } from '../stores/notificationStore';
 import { NotificationPreferencesRepository } from '../../infrastructure/notifications/NotificationPreferencesRepository';
 import { LocalNotificationScheduler } from '../../infrastructure/notifications/LocalNotificationScheduler';
-import { isOnboardingComplete } from '../../infrastructure/storage/onboardingFlag';
+import { resolveOnboardingStatus } from '../../infrastructure/onboarding/resolveOnboardingStatus';
 import type { RootStackParamList } from './types';
 import { SlipScanningScreen } from './SlipScanningScreen';
 import { useAppTheme } from '../theme/useAppTheme';
@@ -152,9 +152,12 @@ export function RootNavigator(): React.JSX.Element {
   const onboardingCompleted = useAppStore((s) => s.onboardingCompleted);
   const setOnboardingCompleted = useAppStore((s) => s.setOnboardingCompleted);
 
-  // Resolve onboarding flag whenever session + household are known. Depend on
-  // user id (not session object) so Supabase TOKEN_REFRESHED events don't
-  // transiently reset the flag to null.
+  // Resolve onboarding status whenever session + household are known. Depend
+  // on user id (not session object) so Supabase TOKEN_REFRESHED events don't
+  // transiently reset the flag to null. The resolver falls back to local and
+  // server data when the device flag is missing, so signing in to an
+  // already-set-up household does not re-run the wizard (fresh install,
+  // cleared data, or a second device).
   const userId = session?.user?.id ?? null;
   useEffect(() => {
     if (!userId || !householdId) {
@@ -162,13 +165,13 @@ export function RootNavigator(): React.JSX.Element {
       return;
     }
     let cancelled = false;
-    isOnboardingComplete(userId, householdId)
+    resolveOnboardingStatus(userId, householdId)
       .then((done) => {
         if (!cancelled) setOnboardingCompleted(done);
       })
       .catch(() => {
-        // AsyncStorage failure — default to not complete so the wizard re-runs
-        // rather than leaving the user stuck on LoadingSplash.
+        // Resolver threw outright — default to not complete so the wizard
+        // re-runs rather than leaving the user stuck on LoadingSplash.
         if (!cancelled) setOnboardingCompleted(false);
       });
     return () => {

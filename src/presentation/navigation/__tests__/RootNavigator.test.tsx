@@ -260,9 +260,9 @@ jest.mock('../../components/shared/LoadingSplash', () => {
   return { LoadingSplash: () => React.createElement(View, { testID: 'loading-splash' }) };
 });
 
-// ─── Mock onboarding flag ─────────────────────────────────────────────────────
-jest.mock('../../../infrastructure/storage/onboardingFlag', () => ({
-  isOnboardingComplete: jest.fn(),
+// ─── Mock onboarding status resolver ──────────────────────────────────────────
+jest.mock('../../../infrastructure/onboarding/resolveOnboardingStatus', () => ({
+  resolveOnboardingStatus: jest.fn(),
 }));
 
 // ─── Mock notificationStore ───────────────────────────────────────────────────
@@ -297,14 +297,14 @@ jest.mock('../../stores/notificationStore', () => {
 
 // No appStore mock — use the real zustand store and set state per test.
 
-import { isOnboardingComplete } from '../../../infrastructure/storage/onboardingFlag';
+import { resolveOnboardingStatus } from '../../../infrastructure/onboarding/resolveOnboardingStatus';
 import { RootNavigator, resolveNotificationTarget } from '../RootNavigator';
 import { useAppStore } from '../../stores/appStore';
 import { usePendingJoinStore } from '../../boot/pendingJoinStore';
 import * as Notifications from 'expo-notifications';
 import { LocalNotificationScheduler } from '../../../infrastructure/notifications/LocalNotificationScheduler';
 
-const mockIsOnboardingComplete = isOnboardingComplete as jest.Mock;
+const mockIsOnboardingComplete = resolveOnboardingStatus as jest.Mock;
 const mockRequestPermissionsAsync = Notifications.requestPermissionsAsync as jest.Mock;
 const mockLocalNotificationScheduler = LocalNotificationScheduler as jest.MockedClass<
   typeof LocalNotificationScheduler
