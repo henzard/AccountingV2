@@ -504,9 +504,19 @@ Deno.test('every read is scoped to the key\u2019s household', async () => {
   const { deps, userLog } = await makeDeps({ userTables: { envelopes: ENVELOPES } });
   await handle(rpcRequest('tools/call', { name: 'list_envelopes' }), deps);
 
-  const householdFilters = userLog.filters.filter((f) => f.column === 'household_id');
-  assert(householdFilters.length >= 2, 'both the envelope and transaction reads are scoped');
-  for (const filter of householdFilters) {
+  // Asserted PER TABLE, not as a count. resolveKey's membership lookup also
+  // filters on household_id, so a count-based assertion would stay green if the
+  // envelope read lost its own filter — while the endpoint happily returned
+  // another household's envelopes. That is the one thing this test exists to
+  // catch, so it must name the tables.
+  for (const table of ['envelopes', 'transactions']) {
+    const scoped = userLog.filters.filter((f) => f.table === table && f.column === 'household_id');
+    assertEquals(scoped.length, 1, `the ${table} read is scoped to one household`);
+    assertEquals(scoped[0].value, HOUSEHOLD_ID);
+  }
+
+  // And nothing anywhere may be scoped to a different household.
+  for (const filter of userLog.filters.filter((f) => f.column === 'household_id')) {
     assertEquals(filter.value, HOUSEHOLD_ID);
   }
 });

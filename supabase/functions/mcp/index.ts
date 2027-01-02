@@ -305,6 +305,11 @@ function isoDate(date: Date): string {
  * the same hazard RestoreService documents as SYNC-9, handled the same way.
  *
  * Pages until a short page arrives, so the caller always gets every row.
+ *
+ * The caller MUST give the builder a unique order. Offset paging over an
+ * unordered query is not just untidy: Postgres makes no promise about row order
+ * between statements, so consecutive pages can overlap or skip rows entirely
+ * and the totals come out wrong in a way .range() alone does not fix.
  */
 async function fetchAllRows(build: () => any, pageSize = 1000): Promise<any[]> {
   const rows: any[] = [];
@@ -325,7 +330,9 @@ async function selectEnvelopes(ctx: ToolContext): Promise<any[]> {
         'id, name, allocated_cents, envelope_type, period_start, is_archived, target_amount_cents, target_date',
       )
       .eq('household_id', ctx.identity.householdId)
-      .is('deleted_at', null),
+      .is('deleted_at', null)
+      // Unique and total, so the pages below partition the rows exactly once.
+      .order('id', { ascending: true }),
   );
 }
 
@@ -387,7 +394,8 @@ const TOOLS: Record<string, ToolDefinition> = {
                 .select('envelope_id, amount_cents')
                 .eq('household_id', ctx.identity.householdId)
                 .in('envelope_id', scopedIds)
-                .is('deleted_at', null),
+                .is('deleted_at', null)
+                .order('id', { ascending: true }),
             );
 
       const spendByEnvelope = new Map<string, number>();
@@ -476,11 +484,16 @@ const TOOLS: Record<string, ToolDefinition> = {
       'List the household debts with balances in cents, smallest balance first (debt-snowball order).',
     inputSchema: { type: 'object', properties: {} },
     run: async (_args, ctx) => {
+      // The description promises smallest-balance-first. Postgres returns rows
+      // in no guaranteed order without ORDER BY, so without this the tool was
+      // free to hand the AI a larger debt first and call it the snowball order.
       const { data, error } = await ctx.db
         .from('debts')
         .select('*')
         .eq('household_id', ctx.identity.householdId)
-        .is('deleted_at', null);
+        .is('deleted_at', null)
+        .order('outstanding_balance_cents', { ascending: true })
+        .order('id', { ascending: true });
       if (error) throw new Error(errorMessage(error));
       return { debts: data ?? [] };
     },

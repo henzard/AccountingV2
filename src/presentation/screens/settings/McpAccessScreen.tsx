@@ -28,7 +28,7 @@
  * compiles independently of that wiring, matching DeleteAccountScreen.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, ScrollView, StyleSheet } from 'react-native';
 import {
   Text,
@@ -116,10 +116,19 @@ export const McpAccessScreen: React.FC<McpAccessScreenProps> = ({ navigation, se
   const keyService = service ?? defaultService();
   const url = endpointUrl();
 
+  // Only the newest list request may paint. The initial load is still in
+  // flight while the user can already create a key, so a slow first response
+  // could land after the post-create refresh and replace the list with a
+  // snapshot taken before the new key existed — hiding it, and with it its
+  // revoke control, until the screen was reopened.
+  const latestRequest = useRef(0);
+
   const refresh = useCallback(async (): Promise<void> => {
     setError(null);
+    const request = ++latestRequest.current;
     try {
-      setKeys(await keyService.list());
+      const listed = await keyService.list();
+      if (request === latestRequest.current) setKeys(listed);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load your keys.');
     } finally {
@@ -186,7 +195,11 @@ export const McpAccessScreen: React.FC<McpAccessScreenProps> = ({ navigation, se
     }
   };
 
-  const canCreate = label.trim() !== '' && isOnline && !busy;
+  // `issued === null` is part of this on purpose: a second key would overwrite
+  // the revealed plaintext of the first, which is shown exactly once. The user
+  // would be left holding an active credential they never saw — so the reveal
+  // has to be dismissed before another key can be made.
+  const canCreate = label.trim() !== '' && isOnline && !busy && issued === null;
   const active = keys.filter((key) => key.revokedAt === null);
 
   return (

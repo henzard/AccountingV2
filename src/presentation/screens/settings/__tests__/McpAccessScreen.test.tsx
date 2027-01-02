@@ -158,6 +158,61 @@ describe('McpAccessScreen — the reveal contract', () => {
   });
 });
 
+describe('McpAccessScreen — the reveal cannot be overwritten', () => {
+  it('refuses a second key while the first plaintext is still on screen', async () => {
+    const service = fakeService();
+    const { getByTestId } = await renderLoaded(service);
+
+    fireEvent.changeText(getByTestId('mcp-label-input'), 'Laptop');
+    fireEvent.press(getByTestId('mcp-create-key'));
+    await waitFor(() => expect(getByTestId('mcp-key-plaintext')).toBeTruthy());
+
+    // A second key would replace the revealed plaintext, leaving the user
+    // holding an active credential they never saw.
+    fireEvent.changeText(getByTestId('mcp-label-input'), 'Desktop');
+    expect(getByTestId('mcp-create-key').props.accessibilityState.disabled).toBe(true);
+    fireEvent.press(getByTestId('mcp-create-key'));
+    expect(service.issue).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows the next key once the reveal is dismissed', async () => {
+    const service = fakeService();
+    const { getByTestId } = await renderLoaded(service);
+
+    fireEvent.changeText(getByTestId('mcp-label-input'), 'Laptop');
+    fireEvent.press(getByTestId('mcp-create-key'));
+    await waitFor(() => expect(getByTestId('mcp-key-plaintext')).toBeTruthy());
+
+    fireEvent.press(getByTestId('mcp-dismiss-key'));
+    fireEvent.changeText(getByTestId('mcp-label-input'), 'Desktop');
+    expect(getByTestId('mcp-create-key').props.accessibilityState.disabled).toBe(false);
+  });
+
+  it('a slow initial list cannot hide a key created while it was loading', async () => {
+    // The initial load resolves LAST, with a snapshot taken before the new key
+    // existed. Without the request guard it would paint over the refresh and
+    // the new key would vanish from the list, revoke control and all.
+    let releaseInitial: (rows: McpApiKeySummary[]) => void = () => {};
+    const initial = new Promise<McpApiKeySummary[]>((resolve) => {
+      releaseInitial = resolve;
+    });
+    const list = jest.fn().mockReturnValueOnce(initial).mockResolvedValue([KEY_ROW]);
+    const service = fakeService({ list });
+
+    const { getByTestId, findByTestId } = render(<McpAccessScreen service={service} />);
+
+    fireEvent.changeText(getByTestId('mcp-label-input'), 'Laptop');
+    fireEvent.press(getByTestId('mcp-create-key'));
+    await findByTestId('mcp-key-row-k1');
+
+    // The stale initial response lands now, empty.
+    releaseInitial([]);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+
+    expect(getByTestId('mcp-key-row-k1')).toBeTruthy();
+  });
+});
+
 describe('McpAccessScreen — creating', () => {
   it('keeps the button disabled until the key is named', async () => {
     const { getByTestId } = await renderLoaded(fakeService());
