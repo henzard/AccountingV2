@@ -904,3 +904,28 @@ Deno.test('create_envelope allows an emergency fund when the old one is archived
 
   assertEquals(adminLog.rpcs.length, 1, 'the write went through');
 });
+
+// ---------------------------------------------------------------------------
+// Protocol negotiation (review finding)
+// ---------------------------------------------------------------------------
+
+Deno.test('initialize echoes a protocol version this server supports', async () => {
+  const { deps } = await makeDeps();
+  const response = await handle(rpcRequest('initialize', { protocolVersion: '2024-11-05' }), deps);
+  assertEquals((await response.json()).result.protocolVersion, '2024-11-05');
+});
+
+Deno.test('initialize answers an unsupported version with one it does speak', async () => {
+  // Echoing the request would tell a client the server speaks a revision it has
+  // never implemented; the client would then fail on whatever changed in it.
+  // MCP's lifecycle says to answer with a version the server DOES support.
+  const { deps } = await makeDeps();
+  const response = await handle(rpcRequest('initialize', { protocolVersion: '2099-01-01' }), deps);
+  assertEquals((await response.json()).result.protocolVersion, '2025-06-18');
+});
+
+Deno.test('initialize falls back when the client states no version', async () => {
+  const { deps } = await makeDeps();
+  const response = await handle(rpcRequest('initialize', {}), deps);
+  assertEquals((await response.json()).result.protocolVersion, '2025-06-18');
+});

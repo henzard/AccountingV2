@@ -68,8 +68,17 @@ export const KEY_PREFIX = 'accv2_mcp_';
 
 const SERVER_NAME = 'accountingv2';
 const SERVER_VERSION = '1.0.0';
-/** Echoed back when the client does not state one. */
+/** Returned when the client states no version, or one this server cannot speak. */
 const FALLBACK_PROTOCOL_VERSION = '2025-06-18';
+
+/**
+ * The MCP revisions this server actually implements. Echoing whatever the
+ * client asked for is not harmless: a client asking for a future revision would
+ * be told the server speaks it, and would then fail on whatever changed in it.
+ * The MCP lifecycle says to answer with a version the server DOES support, and
+ * let the client decide whether it can work with that.
+ */
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -714,8 +723,12 @@ async function dispatch(
   switch (method) {
     case 'initialize': {
       const requested = request.params?.protocolVersion;
+      const negotiated =
+        typeof requested === 'string' && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+          ? requested
+          : FALLBACK_PROTOCOL_VERSION;
       return rpcResult(id, {
-        protocolVersion: typeof requested === 'string' ? requested : FALLBACK_PROTOCOL_VERSION,
+        protocolVersion: negotiated,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
       });
