@@ -290,6 +290,61 @@ describe('RestoreService.restoreHousehold — paging + error propagation (SYNC-9
     expect(local.written.map((w) => w.table)).not.toContain('envelope_contributions');
   });
 
+  it('restores investments, accounts before valuations', async () => {
+    const { service, remote } = build({ households: { [HH]: HH_ROW }, maxSeq: 0 });
+    await service.restoreHousehold(HH, 'owner', USER);
+
+    const tables = remote.recorder.queries.map((q) => q.table);
+    expect(tables).toContain('investment_accounts');
+    expect(tables).toContain('investment_valuations');
+    // An account's value and growth are DERIVED from its valuations, so a
+    // device that joined by restore would show every investment at R0 if the
+    // valuations never came down.
+    expect(tables.indexOf('investment_accounts')).toBeLessThan(
+      tables.indexOf('investment_valuations'),
+    );
+  });
+
+  it('brings the whole valuation series down, not just the newest', async () => {
+    const { service, local } = build({
+      households: { [HH]: HH_ROW },
+      maxSeq: 0,
+      tables: {
+        investment_accounts: [{ id: 'acct-1', household_id: HH, name: 'Satrix TFSA' }],
+        investment_valuations: [
+          { id: 'val-1', household_id: HH, investment_account_id: 'acct-1', value_cents: 4250000 },
+          { id: 'val-2', household_id: HH, investment_account_id: 'acct-1', value_cents: 4600000 },
+        ],
+      },
+    });
+
+    await service.restoreHousehold(HH, 'owner', USER);
+
+    const restored = local.written
+      .filter((w) => w.table === 'investment_valuations')
+      .map((w) => w.row.id as string);
+    // Growth is unanswerable from a single point, which is the whole reason
+    // valuations are a series rather than a column on the account.
+    expect(restored.sort()).toEqual(['val-1', 'val-2']);
+  });
+
+  it('treats missing investment tables as empty instead of failing the restore', async () => {
+    const { service, local } = build({
+      households: { [HH]: HH_ROW },
+      maxSeq: 4,
+      errors: {
+        investment_accounts: "Could not find the table 'public.investment_accounts'",
+        investment_valuations: "Could not find the table 'public.investment_valuations'",
+      },
+    });
+
+    // A client can ship ahead of supabase migration 0024. Blocking every
+    // restore over it would be far worse than restoring without investments.
+    await expect(service.restoreHousehold(HH, 'owner', USER)).resolves.not.toBeNull();
+    expect(local.cursorWrites).toEqual([{ householdId: HH, seq: 4 }]);
+    expect(local.written.map((w) => w.table)).not.toContain('investment_accounts');
+  });
+
   it('still throws for a non-missing-table error on envelope_contributions', async () => {
     const { service } = build({
       households: { [HH]: HH_ROW },

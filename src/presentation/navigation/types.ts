@@ -46,6 +46,7 @@ export type DashboardStackParamList = {
   BabySteps: undefined;
   AddTransaction: AddTransactionParams;
   SinkingFunds: undefined;
+  Investments: undefined;
   Forecast: undefined;
   Budget: undefined;
 };

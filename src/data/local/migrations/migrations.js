@@ -19,6 +19,7 @@ import m0014 from './0014_drop_pending_sync.sql';
 import m0015 from './0015_oplog_applied_and_tx_envelope_idx.sql';
 import m0016 from './0016_envelope_contributions.sql';
 import m0017 from './0017_transaction_hash.sql';
+import m0018 from './0018_investments.sql';
 
 export default {
   journal,
@@ -41,5 +42,6 @@ export default {
     m0015,
     m0016,
     m0017,
+    m0018,
   },
 };
