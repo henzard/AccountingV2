@@ -333,6 +333,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation }) =>
         />
         <Divider />
         <List.Item
+          title="AI access"
+          description="Let an AI assistant read your budget and log spending"
+          left={(props) => <List.Icon {...props} icon="robot-outline" />}
+          right={(props) => <List.Icon {...props} icon="chevron-right" />}
+          onPress={() => navigation.navigate('McpAccess')}
+          testID="mcp-access-item"
+        />
+        <Divider />
+        <List.Item
           title="Sync status"
           description="Sync status, pending changes, and items needing attention"
           left={(props) => <List.Icon {...props} icon="sync" />}
