@@ -11,6 +11,12 @@
  * and a dismissal the user has to press on purpose. Navigating away loses the
  * key, which is why the warning says so before they can.
  *
+ * ── Why there is no Share button ──────────────────────────────────────────
+ * An OS share sheet hands the key to whatever app the user picks — a
+ * messaging app, notes, a mail draft — where a long-lived credential for this
+ * household's finances then persists in that app's storage and backups. Copy
+ * keeps it on the clipboard, which is transient and is what a key is for.
+ *
  * ── Why revoke is a confirm and create is not ──────────────────────────────
  * Creating a key is additive and costs nothing if it is a mis-tap — the user
  * can revoke it. Revoking breaks whatever is already configured against it, so
@@ -23,7 +29,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { View, ScrollView, StyleSheet, Share } from 'react-native';
+import { View, ScrollView, StyleSheet } from 'react-native';
 import {
   Text,
   TextInput,
@@ -159,11 +165,6 @@ export const McpAccessScreen: React.FC<McpAccessScreenProps> = ({ navigation, se
     setCopied(true);
   };
 
-  const handleShare = async (): Promise<void> => {
-    if (issued === null) return;
-    await Share.share({ message: issued.plaintext });
-  };
-
   const handleRevoke = async (key: McpApiKeySummary): Promise<void> => {
     const confirmed = await confirm({
       title: 'Revoke this key?',
@@ -241,7 +242,6 @@ export const McpAccessScreen: React.FC<McpAccessScreenProps> = ({ navigation, se
             )}
           </Card.Content>
           <Card.Actions>
-            <Button onPress={handleShare}>Share</Button>
             <Button mode="contained" onPress={handleCopy} testID="mcp-copy-key">
               Copy
             </Button>

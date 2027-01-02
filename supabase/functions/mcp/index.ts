@@ -149,6 +149,27 @@ export async function resolveKey(deps: HandleDeps, token: string): Promise<KeyId
   if (error) throw new Error(`key lookup failed: ${errorMessage(error)}`);
   if (!data || data.revoked_at) return null;
 
+  // Removal is not revocation. Writes already fail for a removed member --
+  // sync_push checks private.is_household_member -- but READS run on the
+  // service-role client with RLS bypassed, filtered only by household_id, so
+  // without this check a member who left or was removed would keep returning
+  // the household's full financial history indefinitely from their old key.
+  // Nothing in the remove-member or leave path touches mcp_api_keys, so the
+  // read path has to re-check membership itself, on every request.
+  const { data: membership, error: membershipError } = await admin
+    .from('household_members')
+    .select('id')
+    .eq('household_id', data.household_id)
+    .eq('user_id', data.user_id)
+    .is('deleted_at', null)
+    .maybeSingle();
+
+  // As with the key lookup: a failed check is not a failed membership.
+  if (membershipError) {
+    throw new Error(`membership check failed: ${errorMessage(membershipError)}`);
+  }
+  if (!membership) return null;
+
   try {
     await admin
       .from('mcp_api_keys')
@@ -276,16 +297,36 @@ function isoDate(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
+/**
+ * PostgREST caps every response at `max_rows` (1000, supabase/config.toml) and
+ * truncates SILENTLY — no error, no flag. A query that sums rows therefore
+ * under-reports once a household passes the cap, which is worse than failing:
+ * the assistant would report money as available that is already spent. This is
+ * the same hazard RestoreService documents as SYNC-9, handled the same way.
+ *
+ * Pages until a short page arrives, so the caller always gets every row.
+ */
+async function fetchAllRows(build: () => any, pageSize = 1000): Promise<any[]> {
+  const rows: any[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await build().range(from, from + pageSize - 1);
+    if (error) throw new Error(errorMessage(error));
+    const page = data ?? [];
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
+}
+
 async function selectEnvelopes(ctx: ToolContext): Promise<any[]> {
-  const { data, error } = await ctx.db
-    .from('envelopes')
-    .select(
-      'id, name, allocated_cents, envelope_type, period_start, is_archived, target_amount_cents, target_date',
-    )
-    .eq('household_id', ctx.identity.householdId)
-    .is('deleted_at', null);
-  if (error) throw new Error(errorMessage(error));
-  return data ?? [];
+  return await fetchAllRows(() =>
+    ctx.db
+      .from('envelopes')
+      .select(
+        'id, name, allocated_cents, envelope_type, period_start, is_archived, target_amount_cents, target_date',
+      )
+      .eq('household_id', ctx.identity.householdId)
+      .is('deleted_at', null),
+  );
 }
 
 /**
@@ -334,15 +375,23 @@ const TOOLS: Record<string, ToolDefinition> = {
 
       const scoped = envelopes.filter((envelope) => inScope(envelope, periodStart));
 
-      const { data: transactions, error } = await ctx.db
-        .from('transactions')
-        .select('envelope_id, amount_cents')
-        .eq('household_id', ctx.identity.householdId)
-        .is('deleted_at', null);
-      if (error) throw new Error(errorMessage(error));
+      // Scoped to the envelopes actually being reported AND paged: without the
+      // paging this silently summed only the first max_rows transactions.
+      const scopedIds = scoped.map((envelope) => envelope.id);
+      const transactions =
+        scopedIds.length === 0
+          ? []
+          : await fetchAllRows(() =>
+              ctx.db
+                .from('transactions')
+                .select('envelope_id, amount_cents')
+                .eq('household_id', ctx.identity.householdId)
+                .in('envelope_id', scopedIds)
+                .is('deleted_at', null),
+            );
 
       const spendByEnvelope = new Map<string, number>();
-      for (const transaction of transactions ?? []) {
+      for (const transaction of transactions) {
         spendByEnvelope.set(
           transaction.envelope_id,
           (spendByEnvelope.get(transaction.envelope_id) ?? 0) + (transaction.amount_cents ?? 0),
@@ -557,10 +606,37 @@ const TOOLS: Record<string, ToolDefinition> = {
       const envelopeType = typeof args.envelopeType === 'string' ? args.envelopeType : 'spending';
 
       const envelopes = await selectEnvelopes(ctx);
+
+      // The household may hold only ONE active emergency fund. There is no
+      // server-side uniqueness for it -- only a local unique index
+      // (0013_emf_unique.sql) -- and SyncEngine.applyOne applies pulled inserts
+      // with INSERT OR IGNORE. So a second one would be accepted here, written
+      // to the oplog, and then silently dropped by every phone: present on the
+      // server and in later MCP reads, absent on every device. That is exactly
+      // the divergence routing writes through the oplog exists to prevent, so
+      // it has to be refused here, as CreateEnvelopeUseCase refuses it.
+      if (envelopeType === 'emergency_fund') {
+        const existing = envelopes.find(
+          (envelope) => envelope.envelope_type === 'emergency_fund' && !envelope.is_archived,
+        );
+        if (existing) {
+          throw new Error(
+            'This household already has an active emergency fund envelope. ' +
+              'Only one is allowed, so this one was not created.',
+          );
+        }
+      }
+
       const periodStart =
         typeof args.periodStart === 'string' && args.periodStart.trim() !== ''
           ? args.periodStart.trim()
           : (latestPeriodStart(envelopes) ?? isoDate(ctx.deps.now()));
+
+      // Must match CreateEnvelopeUseCase: every savings or emergency-fund
+      // envelope the app creates is savings-locked. Hardcoding false produced a
+      // savings envelope that breaks an invariant every phone-created one
+      // holds -- and then syncs that row to every device.
+      const isSavingsLocked = envelopeType === 'savings' || envelopeType === 'emergency_fund';
 
       const nowIso = ctx.deps.now().toISOString();
       const rowId = ctx.deps.newId();
@@ -569,7 +645,7 @@ const TOOLS: Record<string, ToolDefinition> = {
         allocated_cents: allocatedCents,
         envelope_type: envelopeType,
         period_start: periodStart,
-        is_savings_locked: false,
+        is_savings_locked: isSavingsLocked,
         is_archived: false,
         created_at: nowIso,
         updated_at: nowIso,
