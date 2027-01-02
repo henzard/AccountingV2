@@ -11,6 +11,12 @@
  * and a dismissal the user has to press on purpose. Navigating away loses the
  * key, which is why the warning says so before they can.
  *
+ * ── Why there is no Share button ──────────────────────────────────────────
+ * An OS share sheet hands the key to whatever app the user picks — a
+ * messaging app, notes, a mail draft — where a long-lived credential for this
+ * household's finances then persists in that app's storage and backups. Copy
+ * keeps it on the clipboard, which is transient and is what a key is for.
+ *
  * ── Why revoke is a confirm and create is not ──────────────────────────────
  * Creating a key is additive and costs nothing if it is a mis-tap — the user
  * can revoke it. Revoking breaks whatever is already configured against it, so
@@ -22,8 +28,8 @@
  * compiles independently of that wiring, matching DeleteAccountScreen.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { View, ScrollView, StyleSheet, Share } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { View, ScrollView, StyleSheet } from 'react-native';
 import {
   Text,
   TextInput,
@@ -110,10 +116,19 @@ export const McpAccessScreen: React.FC<McpAccessScreenProps> = ({ navigation, se
   const keyService = service ?? defaultService();
   const url = endpointUrl();
 
+  // Only the newest list request may paint. The initial load is still in
+  // flight while the user can already create a key, so a slow first response
+  // could land after the post-create refresh and replace the list with a
+  // snapshot taken before the new key existed — hiding it, and with it its
+  // revoke control, until the screen was reopened.
+  const latestRequest = useRef(0);
+
   const refresh = useCallback(async (): Promise<void> => {
     setError(null);
+    const request = ++latestRequest.current;
     try {
-      setKeys(await keyService.list());
+      const listed = await keyService.list();
+      if (request === latestRequest.current) setKeys(listed);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load your keys.');
     } finally {
@@ -159,11 +174,6 @@ export const McpAccessScreen: React.FC<McpAccessScreenProps> = ({ navigation, se
     setCopied(true);
   };
 
-  const handleShare = async (): Promise<void> => {
-    if (issued === null) return;
-    await Share.share({ message: issued.plaintext });
-  };
-
   const handleRevoke = async (key: McpApiKeySummary): Promise<void> => {
     const confirmed = await confirm({
       title: 'Revoke this key?',
@@ -185,7 +195,11 @@ export const McpAccessScreen: React.FC<McpAccessScreenProps> = ({ navigation, se
     }
   };
 
-  const canCreate = label.trim() !== '' && isOnline && !busy;
+  // `issued === null` is part of this on purpose: a second key would overwrite
+  // the revealed plaintext of the first, which is shown exactly once. The user
+  // would be left holding an active credential they never saw — so the reveal
+  // has to be dismissed before another key can be made.
+  const canCreate = label.trim() !== '' && isOnline && !busy && issued === null;
   const active = keys.filter((key) => key.revokedAt === null);
 
   return (
@@ -241,7 +255,6 @@ export const McpAccessScreen: React.FC<McpAccessScreenProps> = ({ navigation, se
             )}
           </Card.Content>
           <Card.Actions>
-            <Button onPress={handleShare}>Share</Button>
             <Button mode="contained" onPress={handleCopy} testID="mcp-copy-key">
               Copy
             </Button>

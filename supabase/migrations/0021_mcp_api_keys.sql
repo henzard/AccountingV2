@@ -18,15 +18,18 @@
 -- output, not a human-chosen password: there is no dictionary to run and no
 -- work factor worth paying on a per-request lookup path.
 --
--- WHY THE EDGE FUNCTION STILL NEEDS auth.uid(): public.sync_push resolves
--- write permission through private.is_household_member(), which reads
--- auth.uid(). A service-role caller has auth.uid() = NULL, so EVERY op in a
--- service-role push is rejected. The MCP function therefore looks a key up
--- with the service-role client (to read key_hash, which `authenticated` cannot
--- select) and then mints a short-lived JWT with sub = user_id, so all
--- subsequent reads and writes run under the user's own RLS — the same
--- structural guarantee delete_my_account_data() relies on, rather than a
--- household check the function could forget.
+-- WHY sync_push NEEDS auth.uid(): public.sync_push resolves write permission
+-- through private.is_household_member(), which reads auth.uid(). A
+-- service-role caller has auth.uid() = NULL, so EVERY op in a service-role
+-- push is rejected. public.mcp_sync_push (migration 0022) closes that gap: it
+-- resolves the user and household from a key's digest and sets the claims
+-- itself, so no JWT is minted and no signing secret is involved.
+--
+-- WHAT THIS MEANS FOR READS, stated here because it is easy to assume
+-- otherwise: reads do NOT run under the user's RLS. The MCP function queries
+-- with the service-role client and filters on the key's household_id by hand,
+-- and re-checks household membership on every request (removal is not
+-- revocation). Only the WRITE path is protected structurally, by sync_push.
 --
 -- COLUMN-LEVEL GRANTS: the phone must insert a key and revoke a key, and must
 -- never be able to read back a key_hash (no offline lookup surface from a

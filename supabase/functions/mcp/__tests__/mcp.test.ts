@@ -17,10 +17,12 @@ type CallLog = {
   filters: Array<{ table: string; column: string; value: unknown }>;
   updates: Array<{ table: string; values: Record<string, unknown> }>;
   rpcs: Array<{ fn: string; params: Record<string, any> }>;
+  /** Every paged fetch, so a test can prove reads are not truncated. */
+  ranges: Array<{ table: string; from: number; to: number }>;
 };
 
 function emptyLog(): CallLog {
-  return { filters: [], updates: [], rpcs: [] };
+  return { filters: [], updates: [], rpcs: [], ranges: [] };
 }
 
 /** A chainable, awaitable PostgREST-ish builder that resolves to `result`. */
@@ -45,6 +47,16 @@ function makeQuery(table: string, result: unknown, log: CallLog): any {
     lte: (column: string, value: unknown) => {
       log.filters.push({ table, column, value });
       return builder;
+    },
+    in: (column: string, value: unknown) => {
+      log.filters.push({ table, column, value });
+      return builder;
+    },
+    // Terminal, because fetchAllRows pages with it. One page of fewer than
+    // pageSize rows ends the loop, which is every fixture here.
+    range: (from: number, to: number) => {
+      log.ranges.push({ table, from, to });
+      return Promise.resolve(result);
     },
     maybeSingle: () => Promise.resolve(result),
     then: (onFulfilled: any, onRejected: any) =>
@@ -86,6 +98,8 @@ function makeClient(log: CallLog, options: ClientOptions = {}): any {
 
 interface DepsOptions {
   keyRow?: Record<string, unknown> | null;
+  membershipRow?: Record<string, unknown> | null;
+  membershipError?: unknown;
   keyError?: unknown;
   userTables?: Record<string, unknown>;
   rpcResult?: (params: Record<string, any>) => unknown;
@@ -108,6 +122,12 @@ async function makeDeps(
   const adminClient = makeClient(adminLog, {
     tables: {
       mcp_api_keys: { data: keyRow, error: options.keyError ?? null },
+      // resolveKey re-checks membership on every request, because removal is
+      // not revocation. Default: still a member.
+      household_members:
+        options.membershipRow === undefined
+          ? { data: { id: 'hm-1' }, error: null }
+          : { data: options.membershipRow, error: options.membershipError ?? null },
       ...(options.userTables ?? {}),
     },
     rpcResult: options.rpcResult,
@@ -484,9 +504,19 @@ Deno.test('every read is scoped to the key\u2019s household', async () => {
   const { deps, userLog } = await makeDeps({ userTables: { envelopes: ENVELOPES } });
   await handle(rpcRequest('tools/call', { name: 'list_envelopes' }), deps);
 
-  const householdFilters = userLog.filters.filter((f) => f.column === 'household_id');
-  assert(householdFilters.length >= 2, 'both the envelope and transaction reads are scoped');
-  for (const filter of householdFilters) {
+  // Asserted PER TABLE, not as a count. resolveKey's membership lookup also
+  // filters on household_id, so a count-based assertion would stay green if the
+  // envelope read lost its own filter — while the endpoint happily returned
+  // another household's envelopes. That is the one thing this test exists to
+  // catch, so it must name the tables.
+  for (const table of ['envelopes', 'transactions']) {
+    const scoped = userLog.filters.filter((f) => f.table === table && f.column === 'household_id');
+    assertEquals(scoped.length, 1, `the ${table} read is scoped to one household`);
+    assertEquals(scoped[0].value, HOUSEHOLD_ID);
+  }
+
+  // And nothing anywhere may be scoped to a different household.
+  for (const filter of userLog.filters.filter((f) => f.column === 'household_id')) {
     assertEquals(filter.value, HOUSEHOLD_ID);
   }
 });
@@ -681,4 +711,221 @@ Deno.test('create_envelope requires a name', async () => {
 
   assertEquals(body.result.isError, true);
   assertEquals(userLog.rpcs.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Removal is not revocation (review finding, high)
+// ---------------------------------------------------------------------------
+
+Deno.test('a key belonging to a removed member stops working', async () => {
+  // Writes already fail for a removed member -- sync_push checks
+  // private.is_household_member -- but reads run on the service-role client
+  // with RLS bypassed. Without the membership re-check, someone removed from
+  // the household kept reading its full financial history from their old key.
+  const { deps } = await makeDeps({ membershipRow: null });
+  const response = await handle(rpcRequest('tools/list'), deps);
+
+  assertEquals(response.status, 401);
+  assertEquals((await response.json()).error, 'invalid_api_key');
+});
+
+Deno.test('membership is re-checked on the household and user of the key', async () => {
+  const { deps, adminLog } = await makeDeps();
+  await handle(rpcRequest('tools/list'), deps);
+
+  const checks = adminLog.filters.filter((f) => f.table === 'household_members');
+  assertEquals(
+    checks.map((f) => [f.column, f.value]),
+    [
+      ['household_id', HOUSEHOLD_ID],
+      ['user_id', USER_ID],
+      ['deleted_at', null],
+    ],
+  );
+});
+
+Deno.test('a failed membership check is a 503, not a 401', async () => {
+  // Same reasoning as the key lookup: a broken database must not be reported
+  // to the user as "you are no longer a member".
+  const { deps } = await makeDeps({
+    membershipRow: null,
+    membershipError: { message: 'connection refused' },
+  });
+  const response = await handle(rpcRequest('tools/list'), deps);
+
+  assertEquals(response.status, 503);
+});
+
+// ---------------------------------------------------------------------------
+// PostgREST truncates at max_rows silently (review finding, high)
+// ---------------------------------------------------------------------------
+
+Deno.test('reads are paged, so a large household is not silently truncated', async () => {
+  const { deps, adminLog } = await makeDeps({
+    userTables: {
+      envelopes: ENVELOPES,
+      transactions: { data: [{ envelope_id: 'env-food', amount_cents: 5_000 }], error: null },
+    },
+  });
+  await handle(rpcRequest('tools/call', { name: 'list_envelopes', arguments: {} }), deps);
+
+  // Both the envelope read and the ledger read must go through .range().
+  // Without this they return at most max_rows (1000) with no error and no
+  // flag, so spend totals under-report and the assistant reports money as
+  // available that is already spent.
+  const tables = adminLog.ranges.map((r) => r.table);
+  assert(tables.includes('envelopes'), 'envelopes read is paged');
+  assert(tables.includes('transactions'), 'ledger read is paged');
+  for (const range of adminLog.ranges) {
+    assertEquals(range.from, 0);
+    assertEquals(range.to, 999);
+  }
+});
+
+Deno.test('the ledger read is scoped to the envelopes being reported', async () => {
+  const { deps, adminLog } = await makeDeps({
+    userTables: {
+      envelopes: ENVELOPES,
+      transactions: { data: [], error: null },
+    },
+  });
+  await handle(rpcRequest('tools/call', { name: 'list_envelopes', arguments: {} }), deps);
+
+  const scope = adminLog.filters.find(
+    (f) => f.table === 'transactions' && f.column === 'envelope_id',
+  );
+  assert(scope, 'the ledger read names the envelopes in scope');
+  assert(Array.isArray(scope.value));
+});
+
+// ---------------------------------------------------------------------------
+// create_envelope must not diverge from CreateEnvelopeUseCase (review findings)
+// ---------------------------------------------------------------------------
+
+Deno.test('create_envelope savings-locks a savings envelope', async () => {
+  const { deps, adminLog } = await makeDeps({
+    userTables: { envelopes: ENVELOPES },
+  });
+  await handle(
+    rpcRequest('tools/call', {
+      name: 'create_envelope',
+      arguments: { name: 'Holiday', envelopeType: 'savings' },
+    }),
+    deps,
+  );
+
+  // Every savings envelope the app creates is savings-locked
+  // (CreateEnvelopeUseCase). A hardcoded false wrote a row breaking that
+  // invariant to every device.
+  const op = adminLog.rpcs[0].params.p_ops[0];
+  assertEquals(op.payload.is_savings_locked, true);
+});
+
+Deno.test('create_envelope leaves a spending envelope unlocked', async () => {
+  const { deps, adminLog } = await makeDeps({
+    userTables: { envelopes: ENVELOPES },
+  });
+  await handle(
+    rpcRequest('tools/call', {
+      name: 'create_envelope',
+      arguments: { name: 'Petrol', envelopeType: 'spending' },
+    }),
+    deps,
+  );
+
+  assertEquals(adminLog.rpcs[0].params.p_ops[0].payload.is_savings_locked, false);
+});
+
+Deno.test('create_envelope refuses a second active emergency fund', async () => {
+  // There is no server-side uniqueness for this, and SyncEngine applies pulled
+  // inserts with INSERT OR IGNORE -- so a second one would exist on the server
+  // and in MCP reads but on no device, which is the exact divergence the oplog
+  // path exists to prevent.
+  const withEmf = {
+    data: [
+      ...ENVELOPES.data,
+      {
+        id: 'env-emf',
+        name: 'Emergency fund',
+        allocated_cents: 0,
+        envelope_type: 'emergency_fund',
+        period_start: '2027-01-01',
+        is_archived: false,
+        target_amount_cents: null,
+        target_date: null,
+      },
+    ],
+    error: null,
+  };
+  const { deps, adminLog } = await makeDeps({ userTables: { envelopes: withEmf } });
+
+  const response = await handle(
+    rpcRequest('tools/call', {
+      name: 'create_envelope',
+      arguments: { name: 'Another EF', envelopeType: 'emergency_fund' },
+    }),
+    deps,
+  );
+  const body = await response.json();
+
+  assertEquals(body.result.isError, true);
+  assert(
+    body.result.content[0].text.includes('already has an active emergency fund'),
+    'says why it was refused',
+  );
+  assertEquals(adminLog.rpcs.length, 0, 'nothing was written');
+});
+
+Deno.test('create_envelope allows an emergency fund when the old one is archived', async () => {
+  const archived = {
+    data: [
+      {
+        id: 'env-emf-old',
+        name: 'Emergency fund',
+        allocated_cents: 0,
+        envelope_type: 'emergency_fund',
+        period_start: '2026-12-01',
+        is_archived: true,
+        target_amount_cents: null,
+        target_date: null,
+      },
+    ],
+    error: null,
+  };
+  const { deps, adminLog } = await makeDeps({ userTables: { envelopes: archived } });
+
+  await handle(
+    rpcRequest('tools/call', {
+      name: 'create_envelope',
+      arguments: { name: 'New EF', envelopeType: 'emergency_fund' },
+    }),
+    deps,
+  );
+
+  assertEquals(adminLog.rpcs.length, 1, 'the write went through');
+});
+
+// ---------------------------------------------------------------------------
+// Protocol negotiation (review finding)
+// ---------------------------------------------------------------------------
+
+Deno.test('initialize echoes a protocol version this server supports', async () => {
+  const { deps } = await makeDeps();
+  const response = await handle(rpcRequest('initialize', { protocolVersion: '2024-11-05' }), deps);
+  assertEquals((await response.json()).result.protocolVersion, '2024-11-05');
+});
+
+Deno.test('initialize answers an unsupported version with one it does speak', async () => {
+  // Echoing the request would tell a client the server speaks a revision it has
+  // never implemented; the client would then fail on whatever changed in it.
+  // MCP's lifecycle says to answer with a version the server DOES support.
+  const { deps } = await makeDeps();
+  const response = await handle(rpcRequest('initialize', { protocolVersion: '2099-01-01' }), deps);
+  assertEquals((await response.json()).result.protocolVersion, '2025-06-18');
+});
+
+Deno.test('initialize falls back when the client states no version', async () => {
+  const { deps } = await makeDeps();
+  const response = await handle(rpcRequest('initialize', {}), deps);
+  assertEquals((await response.json()).result.protocolVersion, '2025-06-18');
 });
