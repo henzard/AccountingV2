@@ -267,16 +267,55 @@ describe('investments replicate through the real sync path', () => {
     expect(valuation.rows[0].row.value_cents).toBe(4250000);
   });
 
-  it('refuses a payload key that is not a real column', async () => {
-    harness.deviceWrite(deviceA, {
-      kind: 'insert',
+  it('rejects a payload key that is not a real column, at BOTH layers', async () => {
+    // Layer 1, on the phone: the local table has no such column either, so the
+    // write never even becomes an op. A device cannot queue this by accident.
+    expect(() =>
+      harness.deviceWrite(deviceA, {
+        kind: 'insert',
+        table: 'investment_accounts',
+        row: accountRow('acct-bad', HH, { not_a_column: 1 }),
+      }),
+    ).toThrow(/not_a_column/);
+
+    // Layer 2, on the server, which is the one that actually matters: a forged
+    // op, or one from a client built against a schema this server does not
+    // have, must be refused rather than written. Reaching this guard REQUIRES
+    // bypassing deviceWrite -- going through it can only ever test layer 1,
+    // which is how this test was wrong the first time.
+    const forged = {
+      v: '1',
+      op_id: '00000000-0000-4000-8000-0000000000ff',
+      household_id: HH,
       table: 'investment_accounts',
-      row: accountRow('acct-bad', HH, { not_a_column: 1 }),
-    });
+      row_id: 'acct-forged',
+      op_type: 'insert',
+      payload: {
+        name: 'Forged',
+        account_type: 'tfsa',
+        sort_order: 0,
+        not_a_column: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      device_id: deviceA.id,
+      actor_user_id: TEST_USER_UUID,
+      client_created_at: new Date().toISOString(),
+    };
 
-    const results = await harness.push(deviceA);
+    const res = await client.query<{ r: { status: string; code?: string }[] }>(
+      'SELECT public.sync_push($1::jsonb) AS r',
+      [JSON.stringify([forged])],
+    );
 
-    expect(results[0].status).toBe('rejected');
-    expect(results[0].code).toBe('forbidden_column');
+    expect(res.rows[0].r[0].status).toBe('rejected');
+    expect(res.rows[0].r[0].code).toBe('forbidden_column');
+
+    // And nothing was written despite the rejection.
+    const landed = await client.query(
+      'SELECT count(*)::int AS n FROM public.investment_accounts WHERE id = $1',
+      ['acct-forged'],
+    );
+    expect(landed.rows[0].n).toBe(0);
   });
 });
