@@ -6,6 +6,7 @@ import { AddEditEnvelopeScreen } from '../screens/envelopes/AddEditEnvelopeScree
 import { AddTransactionScreen } from '../screens/transactions/AddTransactionScreen';
 import { BabyStepsScreen } from '../screens/babySteps/BabyStepsScreen';
 import { SinkingFundsScreen } from '../screens/sinkingFunds/SinkingFundsScreen';
+import { InvestmentsScreen } from '../screens/investments/InvestmentsScreen';
 import { ForecastScreen } from '../screens/forecasting/ForecastScreen';
 import { BudgetScreen } from '../screens/budgets/BudgetScreen';
 import { CelebrationModalHost } from '../screens/babySteps/CelebrationModalHost';
@@ -50,6 +51,11 @@ export function DashboardStackNavigator(): React.JSX.Element {
           name="AddTransaction"
           component={AddTransactionScreen}
           options={{ title: 'Add Transaction' }}
+        />
+        <Stack.Screen
+          name="Investments"
+          component={InvestmentsScreen}
+          options={{ title: 'Investments' }}
         />
         <Stack.Screen name="Forecast" component={ForecastScreen} options={{ title: 'Forecast' }} />
         <Stack.Screen name="Budget" component={BudgetScreen} options={{ title: 'Budget' }} />

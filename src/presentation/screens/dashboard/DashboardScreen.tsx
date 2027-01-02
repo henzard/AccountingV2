@@ -573,6 +573,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation }) 
               onPress: () => navigation.navigate('Budget'),
               testID: 'budget-entry',
             },
+            {
+              icon: 'trending-up',
+              label: 'Investments',
+              onPress: () => navigation.navigate('Investments'),
+              testID: 'investments-entry',
+            },
           ].map((btn) => (
             <TouchableOpacity
               key={btn.label}

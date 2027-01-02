@@ -13,6 +13,8 @@ import {
   meterReadings,
   babySteps,
   slipQueue,
+  investmentAccounts,
+  investmentValuations,
   userConsent,
 } from '../local/schema';
 import { toLocalRow } from './rowConverters';
@@ -50,7 +52,9 @@ type RestorableTable =
   | typeof debts
   | typeof meterReadings
   | typeof babySteps
-  | typeof slipQueue;
+  | typeof slipQueue
+  | typeof investmentAccounts
+  | typeof investmentValuations;
 
 interface TableSnapshot {
   localTable: RestorableTable;
@@ -293,6 +297,25 @@ export class RestoreService {
       {
         localTable: slipQueue,
         rows: await this.fetchAll('slip_queue', 'household_id', householdId),
+      },
+      {
+        // `optional` for both: a client can ship ahead of supabase migration
+        // 0024, and a restore that blocked entirely because investments are
+        // missing would be far worse than a restore without them.
+        localTable: investmentAccounts,
+        rows: await this.fetchAll('investment_accounts', 'household_id', householdId, {
+          optional: true,
+        }),
+      },
+      {
+        // AFTER investment_accounts: an account's current value and growth are
+        // derived from its valuations, so a device that joins by restore shows
+        // every investment at R0 without them -- the same trap
+        // envelope_contributions documents above.
+        localTable: investmentValuations,
+        rows: await this.fetchAll('investment_valuations', 'household_id', householdId, {
+          optional: true,
+        }),
       },
     ];
     // `user_consent`'s primary key is `user_id`, not `id` — it has no `id`
