@@ -59,6 +59,20 @@ function seedHousehold(raw: Database.Database, hh: string, suffix: string): void
     .run(`debt-${suffix}`, hh, NOW, NOW);
   raw
     .prepare(
+      `INSERT INTO investment_accounts (id, household_id, name, account_type, institution,
+                                        sort_order, created_at, updated_at)
+       VALUES (?, ?, 'Satrix TFSA', 'tfsa', 'Satrix', 0, ?, ?)`,
+    )
+    .run(`inv-${suffix}`, hh, NOW, NOW);
+  raw
+    .prepare(
+      `INSERT INTO investment_valuations (id, household_id, investment_account_id, value_cents,
+                                          contributed_cents, as_of_date, created_at, updated_at)
+       VALUES (?, ?, ?, 4250000, 3600000, '2026-12-31', ?, ?)`,
+    )
+    .run(`invval-${suffix}`, hh, `inv-${suffix}`, NOW, NOW);
+  raw
+    .prepare(
       `INSERT INTO meter_readings (id, household_id, meter_type, reading_value, reading_date, created_at, updated_at)
        VALUES (?, ?, 'electricity', 1234.5, '2026-01-03', ?, ?)`,
     )
@@ -146,6 +160,13 @@ describe('PurgeLocalHouseholdDataUseCase (real migrated SQLite)', () => {
       'envelope_contributions',
       'envelopes',
       'household_members',
+      // Added by local migration 0018. Both are household-scoped, so the purge
+      // finds them on its own and this list was the only thing to update --
+      // which is what the tripwire above is for. An investment portfolio left
+      // behind on a phone after leaving a household is a worse leak than most
+      // rows here.
+      'investment_accounts',
+      'investment_valuations',
       'meter_readings',
       'oplog',
       'score_history',
@@ -187,6 +208,8 @@ describe('PurgeLocalHouseholdDataUseCase (real migrated SQLite)', () => {
       'envelope_contributions',
       'envelopes',
       'household_members',
+      'investment_accounts',
+      'investment_valuations',
       'meter_readings',
       'oplog',
       'score_history',

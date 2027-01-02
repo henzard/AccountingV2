@@ -6,6 +6,7 @@ export { transactions } from './transactions';
 export { meterReadings } from './meterReadings';
 export { debts } from './debts';
 export { babySteps } from './babySteps';
+export { investmentAccounts, investmentValuations } from './investments';
 export { slipQueue } from './slipQueue';
 export { auditEvents } from './auditEvents';
 export * from './userConsent';

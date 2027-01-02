@@ -126,6 +126,13 @@
       "when": 1798761600000,
       "tag": "0017_transaction_hash",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798848000000,
+      "tag": "0018_investments",
+      "breakpoints": true
     }
   ]
 }
